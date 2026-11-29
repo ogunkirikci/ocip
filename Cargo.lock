@@ -653,6 +653,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocip-envoy"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "ocip-client",
+ "ocip-core",
+ "ocip-server",
+ "prost",
+ "prost-types",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "ocip-proto"
 version = "0.1.0"
 dependencies = [

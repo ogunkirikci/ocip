@@ -1,0 +1,111 @@
+x-pilot-image: &pilot-image
+  image: ocip-envoy-pilot:local
+  pull_policy: never
+
+x-adapter: &adapter
+  <<: *pilot-image
+  depends_on:
+    ocip:
+      condition: service_healthy
+  volumes:
+    - adapter-tls:/tls:ro
+  environment:
+    ADAPTER_PORT: "5444"
+  healthcheck:
+    test: ["CMD-SHELL", "bash -c ': >/dev/tcp/127.0.0.1/$$ADAPTER_PORT'"]
+    interval: 1s
+    timeout: 1s
+    retries: 15
+
+services:
+  certs:
+    <<: *pilot-image
+    volumes:
+      - server-tls:/server-tls
+      - adapter-tls:/adapter-tls
+    command:
+      - bash
+      - -ec
+      - |
+        scratch=$$(mktemp -d)
+        trap 'rm -rf -- "$$scratch"' EXIT
+        bash /pilot/generate-certs.sh "$$scratch"
+        install -m 0644 "$$scratch/ca.pem" "$$scratch/server.pem" /server-tls/
+        install -m 0600 "$$scratch/server.key" /server-tls/
+        install -m 0644 "$$scratch/ca.pem" "$$scratch/client-a.pem" /adapter-tls/
+        install -m 0600 "$$scratch/client-a.key" /adapter-tls/
+
+  ocip:
+    <<: *pilot-image
+    build:
+      context: ../..
+      dockerfile: examples/envoy/Dockerfile
+    command: ["ocip-server", "0.0.0.0:5443", "/tls"]
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    volumes:
+      - server-tls:/tls:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': >/dev/tcp/127.0.0.1/5443'"]
+      interval: 1s
+      timeout: 1s
+      retries: 15
+
+  adapter:
+    <<: *adapter
+    command: ["ocip-envoy", "0.0.0.0:5444", "https://ocip:5443", "localhost", "/tls", "test-mask", "test-mask"]
+
+  allow:
+    <<: *adapter
+    environment: {ADAPTER_PORT: "5445"}
+    command: ["ocip-envoy", "0.0.0.0:5445", "https://ocip:5443", "localhost", "/tls", "test-allow", "test-allow"]
+
+  request-block:
+    <<: *adapter
+    environment: {ADAPTER_PORT: "5446"}
+    command: ["ocip-envoy", "0.0.0.0:5446", "https://ocip:5443", "localhost", "/tls", "test-block", "test-allow"]
+
+  response-block:
+    <<: *adapter
+    environment: {ADAPTER_PORT: "5447"}
+    command: ["ocip-envoy", "0.0.0.0:5447", "https://ocip:5443", "localhost", "/tls", "test-allow", "test-block"]
+
+  multipart-stream:
+    <<: *adapter
+    environment: {ADAPTER_PORT: "5448"}
+    command: ["ocip-envoy", "--multipart-streaming", "0.0.0.0:5448", "https://ocip:5443", "localhost", "/tls", "test-mask", "test-allow"]
+
+  multipart-stream-block:
+    <<: *adapter
+    environment: {ADAPTER_PORT: "5449"}
+    command: ["ocip-envoy", "--multipart-streaming", "0.0.0.0:5449", "https://ocip:5443", "localhost", "/tls", "test-block-on-match", "test-allow"]
+
+  origin:
+    <<: *pilot-image
+    command: ["python3", "/pilot/origin.py"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': >/dev/tcp/127.0.0.1/18081'"]
+      interval: 1s
+      timeout: 1s
+      retries: 15
+
+  envoy:
+    image: envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+    command: ["-c", "/etc/envoy/pilot.yaml", "--log-level", "warning"]
+    depends_on:
+      adapter: {condition: service_healthy}
+      allow: {condition: service_healthy}
+      request-block: {condition: service_healthy}
+      response-block: {condition: service_healthy}
+      multipart-stream: {condition: service_healthy}
+      multipart-stream-block: {condition: service_healthy}
+      origin: {condition: service_healthy}
+    ports:
+      - "127.0.0.1:${OCIP_ENVOY_PORT:-18080}:18080"
+    volumes:
+      - ./envoy.yaml:/etc/envoy/pilot.yaml:ro
+
+volumes:
+  server-tls:
+  adapter-tls:
