@@ -1,0 +1,7 @@
+/target/
+
+/.ocip-tools/
+/outputs/
+.DS_Store
+__pycache__/
+*.pyc

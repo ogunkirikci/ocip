@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/ocip-client",
+    "crates/ocip-core",
+    "crates/ocip-proto",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+
+[workspace.dependencies]
+ocip-client = { path = "crates/ocip-client" }
+ocip-core = { path = "crates/ocip-core" }
+ocip-proto = { path = "crates/ocip-proto" }
+prost = "0.14"
+tokio = "1"
+tokio-stream = "0.1"
+tonic = { version = "=0.14.6", features = ["tls-ring"] }
+uuid = { version = "1", features = ["v4"] }

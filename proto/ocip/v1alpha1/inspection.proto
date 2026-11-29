@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package ocip.v1alpha1;
+
+service ContentInspectionService {
+  // Opens one inspection session for one body.
+  rpc Inspect(stream InspectRequest) returns (stream InspectResponse);
+}
+
+enum ProcessingMode {
+  PROCESSING_MODE_UNSPECIFIED = 0;
+  PROCESSING_MODE_BUFFERED = 1;
+  PROCESSING_MODE_STREAMING = 2;
+  PROCESSING_MODE_OBSERVE = 3;
+}
+
+enum Direction {
+  DIRECTION_UNSPECIFIED = 0;
+  DIRECTION_REQUEST = 1;
+  DIRECTION_RESPONSE = 2;
+}
+
+enum Action {
+  ACTION_UNSPECIFIED = 0;
+  ACTION_ALLOW = 1;
+  ACTION_BLOCK = 2;
+  ACTION_MODIFY = 3;
+  ACTION_ERROR = 4;
+}
+
+// Reasons carried by an application-level ERROR. gRPC Errors use trailers.
+enum ErrorReason {
+  ERROR_REASON_UNSPECIFIED = 0;
+  ERROR_REASON_INVALID_CONTENT = 1;
+  ERROR_REASON_ENGINE_UNAVAILABLE = 2;
+  ERROR_REASON_ENGINE_TIMEOUT = 3;
+  ERROR_REASON_INTERNAL_PROCESSING = 4;
+}
+
+message InspectRequest {
+  oneof payload {
+    SessionStart start = 1;
+    ContentChunk chunk = 2;
+    ContentEnd end = 3;
+    SessionAbort abort = 4;
+    OutputAck output_ack = 5;
+  }
+}
+
+message InspectResponse {
+  oneof payload {
+    SessionAccepted accepted = 1;
+    OutputChunk output = 2;
+    SessionComplete complete = 3;
+    InputCredit input_credit = 4;
+  }
+}
+
+message SessionStart {
+  // Client-generated 16-byte opaque correlation ID.
+  bytes session_id = 1;
+  ProcessingMode mode = 2;
+  Direction direction = 3;
+  // Declared media type including an optional charset parameter.
+  string content_type = 4;
+  // Normalized content coding. The MVP accepts "identity".
+  string content_encoding = 5;
+  // The server authorizes this reference using the authenticated peer identity.
+  string policy_ref = 6;
+  StreamingOptions streaming = 7;
+}
+
+message SessionAccepted {
+  ProcessingMode mode = 1;
+  SessionLimits limits = 2;
+  string policy_version = 3;
+  StreamingLimits streaming = 4;
+}
+
+message StreamingOptions {
+  uint64 initial_output_credit_bytes = 1;
+  bool allow_buffered_fallback = 2;
+}
+
+message StreamingLimits {
+  uint32 max_lookahead_bytes = 1;
+  uint64 initial_output_credit_bytes = 2;
+  uint64 initial_input_credit_bytes = 3;
+  uint32 initial_input_credit_chunks = 4;
+}
+
+message OutputAck {
+  // Cumulative bytes handed off to the downstream sender.
+  uint64 output_bytes = 1;
+}
+
+message InputCredit {
+  // Cumulative input released from the server's receive window.
+  uint64 consumed_bytes = 1;
+  uint64 consumed_chunks = 2;
+}
+
+message SessionLimits {
+  uint32 max_chunk_bytes = 1;
+  uint64 max_input_bytes = 2;
+  uint64 max_output_bytes = 3;
+  uint64 idle_timeout_ms = 4;
+  uint64 session_timeout_ms = 5;
+}
+
+message ContentChunk {
+  uint64 sequence = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+// Ends input, including a body of zero bytes.
+message ContentEnd {}
+
+// Requests cancellation while the client send direction is open.
+message SessionAbort {}
+
+message OutputChunk {
+  uint64 sequence = 1;
+  bytes data = 2;
+}
+
+message SessionComplete {
+  Action action = 1;
+  // Set for ACTION_ERROR.
+  ErrorReason error_reason = 2;
+  // Present for ACTION_MODIFY and streaming ACTION_ALLOW, including empty output.
+  optional uint64 output_bytes = 3;
+  // Server-generated 16-byte opaque audit reference.
+  bytes audit_id = 4;
+  // Required for ACTION_BLOCK in STREAMING mode.
+  StreamingBlock streaming_block = 5;
+  // Required on successful OBSERVE results. The enclosing action is ALLOW.
+  optional Action observed_action = 6;
+}
+
+message StreamingBlock {
+  // Bytes the server handed to its transport. This is not downstream delivery.
+  uint64 sent_output_bytes = 1;
+  bool partial_output_possible = 2;
+}

@@ -1,0 +1,13 @@
+[package]
+name = "ocip-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+httparse = "1"
+memchr = "2"
+mime = "0.3"
+serde = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
