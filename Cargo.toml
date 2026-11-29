@@ -1,8 +1,10 @@
 [workspace]
 members = [
+    "crates/ocip-cli",
     "crates/ocip-client",
     "crates/ocip-core",
     "crates/ocip-proto",
+    "crates/ocip-server",
 ]
 resolver = "3"
 
@@ -14,6 +16,7 @@ rust-version = "1.95"
 ocip-client = { path = "crates/ocip-client" }
 ocip-core = { path = "crates/ocip-core" }
 ocip-proto = { path = "crates/ocip-proto" }
+ocip-server = { path = "crates/ocip-server" }
 prost = "0.14"
 tokio = "1"
 tokio-stream = "0.1"

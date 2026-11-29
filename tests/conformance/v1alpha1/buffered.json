@@ -1,0 +1,135 @@
+{
+  "format_version": 1,
+  "protocol": "ocip.v1alpha1",
+  "profile": "BUFFERED",
+  "cases": [
+    {
+      "id": "allow-original",
+      "targets": ["server", "client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-allow"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentChunk", "sequence": 0, "offset": 0, "data_hex": "6162"},
+        {"from": "client", "type": "ContentChunk", "sequence": 1, "offset": 2, "data_hex": "63"},
+        {"from": "client", "type": "ContentEnd"},
+        {"from": "client", "type": "HalfClose"},
+        {"from": "server", "type": "SessionComplete", "action": "ALLOW"},
+        {"from": "server", "type": "GrpcStatus", "code": "OK"}
+      ],
+      "expected": {"sdk_outcome": "ALLOW", "body_source": "ORIGINAL", "body_hex": "616263"}
+    },
+    {
+      "id": "allow-empty",
+      "targets": ["server", "client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-allow"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentEnd"},
+        {"from": "client", "type": "HalfClose"},
+        {"from": "server", "type": "SessionComplete", "action": "ALLOW"},
+        {"from": "server", "type": "GrpcStatus", "code": "OK"}
+      ],
+      "expected": {"sdk_outcome": "ALLOW", "body_source": "ORIGINAL", "body_hex": ""}
+    },
+    {
+      "id": "modify-split-utf8",
+      "targets": ["server", "client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-mask"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentChunk", "sequence": 0, "offset": 0, "data_hex": "61c3"},
+        {"from": "client", "type": "ContentChunk", "sequence": 1, "offset": 2, "data_hex": "a962"},
+        {"from": "client", "type": "ContentEnd"},
+        {"from": "server", "type": "OutputChunk", "sequence": 0, "data_hex": "615862"},
+        {"from": "server", "type": "SessionComplete", "action": "MODIFY", "output_bytes": 3},
+        {"from": "server", "type": "GrpcStatus", "code": "OK"}
+      ],
+      "expected": {"sdk_outcome": "MODIFY", "body_source": "OUTPUT", "body_hex": "615862"}
+    },
+    {
+      "id": "block-before-content-end",
+      "targets": ["server", "client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-block"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "server", "type": "SessionComplete", "action": "BLOCK"},
+        {"from": "server", "type": "GrpcStatus", "code": "OK"}
+      ],
+      "expected": {"sdk_outcome": "BLOCK", "body_source": "NONE", "body_hex": null}
+    },
+    {
+      "id": "reject-out-of-order-chunk",
+      "targets": ["server"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-allow"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentChunk", "sequence": 0, "offset": 0, "data_hex": "6162"},
+        {"from": "client", "type": "ContentChunk", "sequence": 2, "offset": 2, "data_hex": "63"},
+        {"from": "server", "type": "GrpcStatus", "code": "INVALID_ARGUMENT", "reason": "PROTOCOL_VIOLATION"}
+      ],
+      "expected": {"sdk_outcome": "PROTOCOL_ERROR", "body_source": "NONE", "body_hex": null}
+    },
+    {
+      "id": "reject-premature-half-close",
+      "targets": ["server"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-allow"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "HalfClose"},
+        {"from": "server", "type": "GrpcStatus", "code": "INVALID_ARGUMENT", "reason": "PROTOCOL_VIOLATION"}
+      ],
+      "expected": {"sdk_outcome": "PROTOCOL_ERROR", "body_source": "NONE", "body_hex": null}
+    },
+    {
+      "id": "missing-terminal-with-ok",
+      "targets": ["client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-allow"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentEnd"},
+        {"from": "server", "type": "GrpcStatus", "code": "OK"}
+      ],
+      "expected": {"sdk_outcome": "PROTOCOL_ERROR", "body_source": "NONE", "body_hex": null}
+    },
+    {
+      "id": "disconnect-before-terminal",
+      "targets": ["client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-allow"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentChunk", "sequence": 0, "offset": 0, "data_hex": "61"},
+        {"from": "client", "type": "ContentEnd"},
+        {"from": "transport", "type": "GrpcStatus", "code": "UNAVAILABLE"}
+      ],
+      "expected": {"sdk_outcome": "INDETERMINATE", "body_source": "NONE", "body_hex": null}
+    },
+    {
+      "id": "disconnect-after-modify-terminal",
+      "targets": ["client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-mask"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentChunk", "sequence": 0, "offset": 0, "data_hex": "c3a9"},
+        {"from": "client", "type": "ContentEnd"},
+        {"from": "server", "type": "OutputChunk", "sequence": 0, "data_hex": "58"},
+        {"from": "server", "type": "SessionComplete", "action": "MODIFY", "output_bytes": 1},
+        {"from": "transport", "type": "GrpcStatus", "code": "UNAVAILABLE"}
+      ],
+      "expected": {"sdk_outcome": "INDETERMINATE", "body_source": "NONE", "body_hex": null}
+    },
+    {
+      "id": "missing-grpc-status-after-modify",
+      "targets": ["client"],
+      "events": [
+        {"from": "client", "type": "SessionStart", "policy": "test-mask"},
+        {"from": "server", "type": "SessionAccepted"},
+        {"from": "client", "type": "ContentChunk", "sequence": 0, "offset": 0, "data_hex": "c3a9"},
+        {"from": "client", "type": "ContentEnd"},
+        {"from": "server", "type": "OutputChunk", "sequence": 0, "data_hex": "58"},
+        {"from": "server", "type": "SessionComplete", "action": "MODIFY", "output_bytes": 1},
+        {"from": "transport", "type": "GrpcStatus", "code": "MISSING"}
+      ],
+      "expected": {"sdk_outcome": "INDETERMINATE", "body_source": "NONE", "body_hex": null}
+    }
+  ]
+}
