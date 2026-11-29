@@ -1,0 +1,19 @@
+[package]
+name = "ocip-icap"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+http = "1"
+httparse = "1"
+ocip-client.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+uuid.workspace = true
+
+[dev-dependencies]
+ocip-server.workspace = true
+tonic.workspace = true

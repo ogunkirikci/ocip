@@ -4,6 +4,7 @@ members = [
     "crates/ocip-client",
     "crates/ocip-core",
     "crates/ocip-envoy",
+    "crates/ocip-icap",
     "crates/ocip-proto",
     "crates/ocip-server",
 ]

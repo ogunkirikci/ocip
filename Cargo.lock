@@ -671,6 +671,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ocip-icap"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "httparse",
+ "ocip-client",
+ "ocip-server",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "uuid",
+]
+
+[[package]]
 name = "ocip-proto"
 version = "0.1.0"
 dependencies = [
