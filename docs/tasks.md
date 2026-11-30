@@ -61,7 +61,7 @@ Faz 1 çıkışında CI için asgari doğrulama `cargo fmt --all -- --check`, `c
 | ☐ **OCIP-028** Sürümleme ve dağıtım | P0 | 008, 025, 026, 027 | Lisans kararı, destek matrisi, güvenlik bildirim politikası ve alpha release adımları. Şema, referans sunucu, SDK, CLI örneği ve vektörler aynı sürüm üzerinden doğrulanır. |
 | ☐ **OCIP-029** Harici uyumluluk provası | P0 | 016, 024, 028 | Temiz ortamda Rust SDK dışında bir istemci, yayımlanacak şemadan üretilir ve black-box uyumluluk paketini çalıştırır. Prova komutları ve sonuç belgelenir. |
 | ☐ **OCIP-031** JSON ve SSE profilleri | P0 | 024, 035 | Buffered JSON ve dize değeri maskeleme doğrulandı. SSE olay sınırları, yeniden ayrıştırma ve hata politikası açık. [İçerik profilleri](protocol.md#mod-ve-içerik-desteği) |
-| ☐ **OCIP-032** WebSocket adaptör pilotu | P0 | 024, 031, 035 | İki yönde tamamlanmış mesaj başına denetim. Parçalama, HTTP/2 Extended CONNECT, geri basınç, kontrol mesajları ve kapanış testleri. Bloklanan mesajdan sıfır bayt iletilir. |
+| ☑ **OCIP-032** WebSocket adaptör pilotu | P0 | 024, 031, 035 | Envoy üzerinden HTTP/1.1 Upgrade ve HTTP/2 Extended CONNECT ile iki yönde mesaj denetimi, parçalama, akış kontrolü, Ping/Pong ve Close doğrulandı. Bloklanan mesajdan sıfır veri çerçevesi iletildi. [Pilot doğrulaması](envoy-pilot.md#websocket-mesaj-denetimi) |
 
 ## Faz 4 · Genişletme
 

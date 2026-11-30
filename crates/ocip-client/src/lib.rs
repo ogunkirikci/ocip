@@ -1,13 +1,15 @@
 //! OCIP client over mutually authenticated gRPC.
 
 mod buffered;
+mod encoding;
 mod observe;
 mod streaming;
 
 use std::{error::Error, time::Duration};
 
 pub use ocip_core::inspection::{
-    ContentProfile, MAX_BUFFERED_BODY_BYTES, MAX_MULTIPART_STREAM_BYTES,
+    ContentProfile, MAX_BINARY_CHUNK_BYTES, MAX_BINARY_STREAM_BYTES, MAX_BUFFERED_BODY_BYTES,
+    MAX_MULTIPART_STREAM_BYTES, MAX_RETAINED_FILE_REQUEST_BYTES,
 };
 use ocip_core::resources::ByteLimits;
 use ocip_proto::v1alpha1::{
@@ -20,6 +22,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tonic::{Code, Request, Status};
 use uuid::Uuid;
 
+pub use encoding::{ContentEncoding, EncodingError};
 pub use observe::{Observation, ObservationDecision, ObservationStats, Observer};
 pub use ocip_proto::v1alpha1::{Direction, ErrorReason, ProcessingMode, StreamingBlock};
 pub use streaming::{
@@ -29,7 +32,7 @@ pub use streaming::{
 /// Body limit for streaming and observation, including streaming fallback.
 pub const MAX_BODY_BYTES: usize = 8_192;
 const MAX_CHUNK_BYTES: usize = 1_024;
-const MAX_MESSAGE_BYTES: usize = 2_048;
+const MAX_MESSAGE_BYTES: usize = ocip_core::inspection::MAX_RETAINED_FILE_CHUNK_BYTES + 1024;
 const DEADLINE: Duration = Duration::from_secs(3);
 
 pub enum Outcome {
@@ -92,6 +95,9 @@ impl Client {
             .map_err(|_| ClientError::Connect)?;
         let channel = endpoint
             .connect_timeout(DEADLINE)
+            .max_frame_size(64 * 1024)
+            .initial_stream_window_size(512 * 1024)
+            .initial_connection_window_size(4 * 1024 * 1024)
             .connect()
             .await
             .map_err(|_| ClientError::Connect)?;

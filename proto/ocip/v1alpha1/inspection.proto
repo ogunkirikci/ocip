@@ -5,6 +5,12 @@ package ocip.v1alpha1;
 service ContentInspectionService {
   // Opens one inspection session for one body.
   rpc Inspect(stream InspectRequest) returns (stream InspectResponse);
+
+  // Inspects a complete identity-coded file of at most 256 KiB in one message.
+  rpc InspectRetainedFile(InspectRetainedFileRequest) returns (InspectRetainedFileResponse);
+
+  // Checks a bounded prefix of a file retained by the caller.
+  rpc PreviewFile(PreviewFileRequest) returns (PreviewFileResponse);
 }
 
 enum ProcessingMode {
@@ -56,6 +62,38 @@ message InspectResponse {
   }
 }
 
+message InspectRetainedFileRequest {
+  // A BUFFERED start with no streaming options.
+  SessionStart start = 1;
+  // The caller retains these unmodified bytes until ALLOW and gRPC OK.
+  bytes body = 2;
+}
+
+message InspectRetainedFileResponse {
+  string policy_version = 1;
+  // Only ALLOW, BLOCK, or ERROR are valid. No replacement body is returned.
+  SessionComplete complete = 2;
+}
+
+message PreviewFileRequest {
+  // A BUFFERED start with no streaming options.
+  SessionStart start = 1;
+  // The first 8 KiB or less of the identity-coded raw file.
+  bytes prefix = 2;
+  bool end_of_body = 3;
+}
+
+message PreviewFileResponse {
+  string policy_version = 1;
+  oneof result {
+    ContinueFileInspection continue_inspection = 2;
+    SessionComplete complete = 3;
+  }
+}
+
+// Start a normal Inspect session with the entire original body.
+message ContinueFileInspection {}
+
 message SessionStart {
   // Client-generated 16-byte opaque correlation ID.
   bytes session_id = 1;
@@ -80,6 +118,8 @@ message SessionAccepted {
 message StreamingOptions {
   uint64 initial_output_credit_bytes = 1;
   bool allow_buffered_fallback = 2;
+  // The caller can provide the unchanged file after a verified ALLOW.
+  bool retain_original = 3;
 }
 
 message StreamingLimits {
@@ -87,6 +127,8 @@ message StreamingLimits {
   uint64 initial_output_credit_bytes = 2;
   uint64 initial_input_credit_bytes = 3;
   uint32 initial_input_credit_chunks = 4;
+  // No output chunks. On ALLOW the caller may use the original file.
+  bool original_on_allow = 5;
 }
 
 message OutputAck {
@@ -130,6 +172,7 @@ message SessionComplete {
   // Set for ACTION_ERROR.
   ErrorReason error_reason = 2;
   // Present for ACTION_MODIFY and streaming ACTION_ALLOW, including empty output.
+  // Zero for an ALLOW with negotiated original_on_allow.
   optional uint64 output_bytes = 3;
   // Server-generated 16-byte opaque audit reference.
   bytes audit_id = 4;

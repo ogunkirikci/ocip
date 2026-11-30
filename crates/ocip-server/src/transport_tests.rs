@@ -23,7 +23,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 use tonic::{Code, Request, Streaming};
 use tower::service_fn;
 
-use crate::{InspectionService, parse_grpc_timeout, session_timeout};
+use crate::{InspectionService, MAX_BINARY_CHUNK_BYTES, parse_grpc_timeout, session_timeout};
 
 struct MemoryConnection(DuplexStream);
 
@@ -75,6 +75,10 @@ struct MemoryHarness {
 }
 
 async fn start() -> MemoryHarness {
+    start_with_service(InspectionService::local_demo().unwrap()).await
+}
+
+async fn start_with_service(service: InspectionService) -> MemoryHarness {
     let certificates = tempfile::tempdir().unwrap();
     let generator =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/local/generate-certs.sh");
@@ -97,8 +101,7 @@ async fn start() -> MemoryHarness {
     let (close, closed) = oneshot::channel();
     let client_ca = Certificate::from_pem(ca.clone());
     let server = tokio::spawn(async move {
-        InspectionService::local_demo()
-            .unwrap()
+        service
             .serve_incoming(
                 ReceiverStream::new(accepted),
                 server_identity,
@@ -162,13 +165,25 @@ impl MemoryHarness {
         mode: ProcessingMode,
         streaming: Option<StreamingOptions>,
     ) -> (mpsc::Sender<InspectRequest>, Streaming<InspectResponse>) {
+        self.begin_content(timeout, policy, mode, streaming, "text/plain")
+            .await
+    }
+
+    async fn begin_content(
+        &mut self,
+        timeout: Duration,
+        policy: &str,
+        mode: ProcessingMode,
+        streaming: Option<StreamingOptions>,
+        content_type: &str,
+    ) -> (mpsc::Sender<InspectRequest>, Streaming<InspectResponse>) {
         let (sender, inbound) = mpsc::channel(2);
         sender
             .send(request(inspect_request::Payload::Start(SessionStart {
                 session_id: uuid::Uuid::new_v4().as_bytes().to_vec(),
                 mode: mode as i32,
                 direction: Direction::Request as i32,
-                content_type: "text/plain".into(),
+                content_type: content_type.into(),
                 content_encoding: "identity".into(),
                 policy_ref: policy.into(),
                 streaming,
@@ -205,7 +220,7 @@ async fn buffered_modify_over_in_memory_mtls() {
             .send(request(inspect_request::Payload::Chunk(ContentChunk {
                 sequence: sequence as u64,
                 offset: (sequence * 2) as u64,
-                data: data.to_vec(),
+                data: data.to_vec().into(),
             })))
             .await
             .unwrap();
@@ -318,6 +333,7 @@ fn streaming_offer(allow_buffered_fallback: bool) -> Option<StreamingOptions> {
     Some(StreamingOptions {
         initial_output_credit_bytes: 4,
         allow_buffered_fallback,
+        retain_original: false,
     })
 }
 
@@ -340,7 +356,7 @@ async fn send_chunk(
         inspect_request::Payload::Chunk(ContentChunk {
             sequence,
             offset,
-            data: data.to_vec(),
+            data: data.to_vec().into(),
         }),
     )
     .await;
@@ -362,6 +378,263 @@ async fn expect_input_credit(stream: &mut Streaming<InspectResponse>, bytes: u64
         (credit.consumed_bytes, credit.consumed_chunks),
         (bytes, chunks)
     );
+}
+
+#[tokio::test]
+async fn unary_file_applies_the_body_limit_and_policy_before_contacting_clamav() {
+    use ocip_core::inspection::MAX_RETAINED_FILE_REQUEST_BYTES;
+    use ocip_proto::v1alpha1::{
+        InspectRetainedFileRequest, PreviewFileRequest, preview_file_response,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("clamd.sock");
+    let scanner = UnixListener::bind(&socket).unwrap();
+    let fixture = tokio::spawn(async move {
+        for (size, reply) in [
+            (MAX_RETAINED_FILE_REQUEST_BYTES, b"stream: OK\0".as_slice()),
+            (64, b"stream: Test.Preview FOUND\0".as_slice()),
+        ] {
+            let (mut stream, _) = scanner.accept().await.unwrap();
+            let mut command = [0; 10];
+            stream.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, b"zINSTREAM\0");
+            assert_eq!(stream.read_u32().await.unwrap(), size as u32);
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body).await.unwrap();
+            assert!(body.iter().all(|byte| *byte == 7));
+            assert_eq!(stream.read_u32().await.unwrap(), 0);
+            stream.write_all(reply).await.unwrap();
+        }
+    });
+    let mut harness =
+        start_with_service(InspectionService::with_clamd_socket(socket).unwrap()).await;
+    let request = |policy: &str, bytes: usize| InspectRetainedFileRequest {
+        start: Some(SessionStart {
+            session_id: vec![1; 16],
+            mode: ProcessingMode::Buffered as i32,
+            direction: Direction::Request as i32,
+            content_type: "application/octet-stream".into(),
+            content_encoding: "identity".into(),
+            policy_ref: policy.into(),
+            streaming: None,
+        }),
+        body: vec![7; bytes].into(),
+    };
+    for (policy, size, code) in [
+        ("unknown", 1, Code::PermissionDenied),
+        ("test-allow", 1, Code::Unimplemented),
+        (
+            "clamav",
+            MAX_RETAINED_FILE_REQUEST_BYTES + 1,
+            Code::ResourceExhausted,
+        ),
+    ] {
+        let status = harness
+            .client
+            .inspect_retained_file(request(policy, size))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), code);
+    }
+    let preview = |end_of_body| {
+        let request = request("clamav", 64);
+        PreviewFileRequest {
+            start: request.start,
+            prefix: request.body,
+            end_of_body,
+        }
+    };
+    let partial = harness
+        .client
+        .preview_file(preview(false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        partial.result,
+        Some(preview_file_response::Result::ContinueInspection(_))
+    ));
+    let result = harness
+        .client
+        .inspect_retained_file(request("clamav", MAX_RETAINED_FILE_REQUEST_BYTES))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.policy_version, "clamav-v1");
+    let complete = result.complete.unwrap();
+    assert_eq!(complete.action, Action::Allow as i32);
+    assert_eq!(complete.output_bytes, None);
+    let full = harness
+        .client
+        .preview_file(preview(true))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(preview_file_response::Result::Complete(complete)) = full.result else {
+        panic!("a complete ClamAV preview must return a verdict");
+    };
+    assert_eq!(complete.action, Action::Block as i32);
+    fixture.await.unwrap();
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn clamav_profile_admits_sixteen_and_reclaims_a_tenant_slot() {
+    // The synthetic allow policy exercises the same enforcement admission
+    // pool without requiring a live scanner in the transport test.
+    let service = InspectionService::with_clamd_socket("unused-test.sock".into()).unwrap();
+    let mut harness = start_with_service(service).await;
+    let mut sessions = Vec::new();
+    for _ in 0..24 {
+        let (sender, mut output) = harness
+            .begin_content(
+                Duration::from_secs(3),
+                "test-allow",
+                ProcessingMode::Streaming,
+                streaming_offer(false),
+                "application/octet-stream",
+            )
+            .await;
+        assert!(matches!(
+            next_payload(&mut output).await,
+            inspect_response::Payload::Accepted(_)
+        ));
+        sessions.push((sender, output));
+    }
+
+    let (_rejected, mut output) = harness
+        .begin(
+            Duration::from_secs(3),
+            "test-allow",
+            ProcessingMode::Buffered,
+            None,
+        )
+        .await;
+    let status = output.message().await.unwrap_err();
+    assert_eq!(status.code(), Code::ResourceExhausted);
+    assert_eq!(
+        status.metadata().get("ocip-error-reason").unwrap(),
+        "TENANT_QUOTA"
+    );
+
+    let (finished, mut output) = sessions.pop().unwrap();
+    send_payload(&finished, inspect_request::Payload::End(ContentEnd {})).await;
+    assert!(matches!(
+        next_payload(&mut output).await,
+        inspect_response::Payload::Complete(_)
+    ));
+    assert!(output.message().await.unwrap().is_none());
+
+    let (replacement, mut output) = harness
+        .begin(
+            Duration::from_secs(3),
+            "test-allow",
+            ProcessingMode::Buffered,
+            None,
+        )
+        .await;
+    assert!(matches!(
+        next_payload(&mut output).await,
+        inspect_response::Payload::Accepted(_)
+    ));
+    drop((replacement, output, sessions));
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn binary_stream_negotiates_large_frames_and_respects_a_smaller_output_offer() {
+    let mut harness = start().await;
+    let frame = vec![0xff; MAX_BINARY_CHUNK_BYTES];
+    for window in [1024_u64, frame.len() as u64] {
+        let (send, mut output) = harness
+            .begin_content(
+                Duration::from_secs(3),
+                "test-allow",
+                ProcessingMode::Streaming,
+                Some(StreamingOptions {
+                    initial_output_credit_bytes: window,
+                    allow_buffered_fallback: false,
+                    retain_original: false,
+                }),
+                "application/octet-stream",
+            )
+            .await;
+        let inspect_response::Payload::Accepted(accepted) = next_payload(&mut output).await else {
+            panic!("expected streaming acceptance");
+        };
+        assert_eq!(
+            accepted.limits.unwrap().max_chunk_bytes as usize,
+            frame.len()
+        );
+        let limits = accepted.streaming.unwrap();
+        assert_eq!(limits.initial_input_credit_bytes, frame.len() as u64);
+        assert_eq!(limits.initial_output_credit_bytes, window);
+        send_chunk(&send, 0, 0, &frame).await;
+        for (sequence, part) in frame.chunks(window as usize).enumerate() {
+            expect_output(&mut output, sequence as u64, part).await;
+            send_payload(
+                &send,
+                inspect_request::Payload::OutputAck(OutputAck {
+                    output_bytes: (sequence as u64 + 1) * window,
+                }),
+            )
+            .await;
+        }
+        expect_input_credit(&mut output, frame.len() as u64, 1).await;
+        send_payload(&send, inspect_request::Payload::End(ContentEnd {})).await;
+        assert!(
+            matches!(next_payload(&mut output).await, inspect_response::Payload::Complete(complete)
+            if complete.action == Action::Allow as i32 && complete.output_bytes == Some(frame.len() as u64))
+        );
+        assert!(output.message().await.unwrap().is_none());
+    }
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn retained_file_stream_allows_a_window_without_echoing_the_body() {
+    let mut harness = start().await;
+    let (send, mut output) = harness
+        .begin_content(
+            Duration::from_secs(3),
+            "test-allow",
+            ProcessingMode::Streaming,
+            Some(StreamingOptions {
+                initial_output_credit_bytes: MAX_BINARY_CHUNK_BYTES as u64,
+                allow_buffered_fallback: false,
+                retain_original: true,
+            }),
+            "application/octet-stream",
+        )
+        .await;
+    let inspect_response::Payload::Accepted(accepted) = next_payload(&mut output).await else {
+        panic!("expected streaming acceptance");
+    };
+    let limits = accepted.streaming.unwrap();
+    assert!(limits.original_on_allow);
+    assert_eq!(limits.initial_input_credit_chunks, 4);
+    assert_eq!(
+        limits.initial_input_credit_bytes,
+        4 * ocip_core::inspection::MAX_RETAINED_FILE_CHUNK_BYTES as u64
+    );
+
+    let frame = vec![0xff; ocip_core::inspection::MAX_RETAINED_FILE_CHUNK_BYTES];
+    for sequence in 0..4 {
+        send_chunk(&send, sequence, sequence * frame.len() as u64, &frame).await;
+    }
+    for consumed in 1..=4 {
+        expect_input_credit(&mut output, consumed * frame.len() as u64, consumed).await;
+    }
+    send_payload(&send, inspect_request::Payload::End(ContentEnd {})).await;
+    assert!(
+        matches!(next_payload(&mut output).await, inspect_response::Payload::Complete(complete)
+        if complete.action == Action::Allow as i32 && complete.output_bytes == Some(0))
+    );
+    assert!(output.message().await.unwrap().is_none());
+    harness.stop().await;
 }
 
 #[tokio::test]

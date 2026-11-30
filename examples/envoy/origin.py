@@ -4,20 +4,30 @@ import base64
 import json
 import socket
 from collections import deque
+from gzip import compress as gzip_compress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Lock
+import brotli
 
 
 records = deque(maxlen=32)
 stream_prefixes = deque(maxlen=32)
 record_lock = Lock()
 original_reply = "réply".encode()
+large_file = b"\x00\xff" * (640 * 1024)
+encoders = {"gzip": lambda body: gzip_compress(body, mtime=0), "br": brotli.compress}
 
 
 class Origin(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path == "/file-download":
+            verdict, _, encoding = query.partition("&")
+            body = large_file + ("é".encode() if verdict == "detected" else b"clean")
+            self.send_body(body, "application/octet-stream", validators=True, encoding=encoding)
+            return
         if not self.path.startswith("/seen/"):
             self.send_error(404)
             return
@@ -46,12 +56,14 @@ class Origin(BaseHTTPRequestHandler):
                 "length": length,
                 "body": base64.b64encode(body).decode(),
                 "digest": self.headers.get("digest"),
+                "encoding": self.headers.get("content-encoding"),
             })
         if case == "origin-drop":
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
             return
-        self.send_body(original_reply if body else b"", "text/plain", validators=True)
+        encoding = self.headers.get("content-encoding", "") if self.path == "/inspect" else ""
+        self.send_body(original_reply if body else b"", "text/plain", validators=True, encoding=encoding)
 
     def read_post_body(self):
         limit = 16 * 1024 * 1024
@@ -70,7 +82,7 @@ class Origin(BaseHTTPRequestHandler):
             if size < 0 or size > limit - len(body):
                 raise ValueError("chunk size")
             chunk = self.rfile.read(size)
-            if chunk and not body and self.path.startswith("/multipart-stream"):
+            if chunk and not body and self.path.startswith(("/multipart-stream", "/file-upload")):
                 with record_lock:
                     stream_prefixes.append(self.headers.get("x-pilot-case"))
             if len(chunk) != size or self.rfile.read(2) != b"\r\n":
@@ -79,10 +91,14 @@ class Origin(BaseHTTPRequestHandler):
                 return bytes(body)
             body.extend(chunk)
 
-    def send_body(self, body, content_type, validators=False):
+    def send_body(self, body, content_type, validators=False, encoding=""):
+        if encoding:
+            body = encoders[encoding](body)
         self.send_response(200)
         self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(body)))
+        if encoding:
+            self.send_header("content-encoding", encoding)
         if validators:
             self.send_header("digest", "sha-256=synthetic")
             self.send_header("etag", '"synthetic"')

@@ -1,23 +1,27 @@
-use std::io;
+use std::{future::poll_fn, io, pin::Pin, task::Poll};
 
-use ocip_core::resources::ByteLimits;
+use bytes::{BufMut, Bytes, BytesMut};
+use ocip_core::inspection::{MAX_FILE_PREVIEW_BYTES, MAX_RETAINED_FILE_CHUNK_BYTES};
+use ocip_core::{resources::ByteLimits, session::Decision};
 use ocip_proto::v1alpha1::{
-    Action, ContentChunk, ContentEnd, InputCredit, InspectRequest, InspectResponse, OutputAck,
-    OutputChunk, ProcessingMode, SessionAccepted, SessionComplete, SessionStart,
-    StreamingOptions as WireStreamingOptions, inspect_request::Payload as RequestPayload,
-    inspect_response::Payload as ResponsePayload,
+    Action, ContentChunk, ContentEnd, InputCredit, InspectRequest, InspectResponse,
+    InspectRetainedFileRequest, OutputAck, OutputChunk, PreviewFileRequest, ProcessingMode,
+    SessionAccepted, SessionComplete, SessionStart, StreamingOptions as WireStreamingOptions,
+    inspect_request::Payload as RequestPayload, inspect_response::Payload as ResponsePayload,
+    preview_file_response,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::io::poll_read_buf;
 use tonic::{Code, Request, Streaming};
 use uuid::Uuid;
 
 use crate::{
-    Client, ClientError, ContentProfile, DEADLINE, Direction, ErrorReason, MAX_BODY_BYTES,
-    MAX_CHUNK_BYTES, MAX_MULTIPART_STREAM_BYTES, Outcome, StreamingBlock, buffered, message,
-    rpc_error,
+    Client, ClientError, ContentProfile, DEADLINE, Direction, ErrorReason, MAX_BINARY_CHUNK_BYTES,
+    MAX_BINARY_STREAM_BYTES, MAX_BODY_BYTES, MAX_CHUNK_BYTES, MAX_RETAINED_FILE_REQUEST_BYTES,
+    Outcome, StreamingBlock, buffered, message, rpc_error,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,8 +109,15 @@ impl Client {
         direction: Direction,
         options: StreamingOptions,
     ) -> Result<(ProcessingMode, StreamingOutcome), StreamingFailure> {
-        self.inspect_stream_with_type(input, output, "text/plain", policy_ref, direction, options)
-            .await
+        self.inspect_stream_with_type(
+            input,
+            output,
+            ("text/plain", StreamProfile::Text),
+            policy_ref,
+            direction,
+            options,
+        )
+        .await
     }
 
     /// Streams a multipart form, whose binary output is provisional until the
@@ -129,14 +140,39 @@ impl Client {
                 released_output_bytes: 0,
             });
         }
+        self.inspect_binary_streaming(input, output, content_type, policy_ref, direction)
+            .await
+    }
+
+    /// Streams an opaque file or multipart form. The output is provisional
+    /// until the terminal decision and gRPC status are verified. Stage it to
+    /// prevent delivery on a block or error.
+    pub async fn inspect_binary_streaming(
+        &mut self,
+        input: impl AsyncRead,
+        output: impl AsyncWrite,
+        content_type: &str,
+        policy_ref: &str,
+        direction: Direction,
+    ) -> Result<StreamingOutcome, StreamingFailure> {
+        let profile = match ContentProfile::from_media_type(content_type) {
+            Some(ContentProfile::File) => StreamProfile::File,
+            Some(ContentProfile::Multipart(_)) => StreamProfile::Multipart,
+            _ => {
+                return Err(StreamingFailure {
+                    kind: ClientError::Protocol.into(),
+                    released_output_bytes: 0,
+                });
+            }
+        };
         self.inspect_stream_with_type(
             input,
             output,
-            content_type,
+            (content_type, profile),
             policy_ref,
             direction,
             StreamingOptions {
-                output_window_bytes: MAX_CHUNK_BYTES as u64,
+                output_window_bytes: MAX_BINARY_CHUNK_BYTES as u64,
                 allow_buffered_fallback: false,
             },
         )
@@ -144,17 +180,162 @@ impl Client {
         .map(|(_, outcome)| outcome)
     }
 
+    /// Inspects an opaque file whose unchanged bytes remain with the caller.
+    /// The caller may release those bytes after a verified ALLOW. Older peers
+    /// may still echo the unchanged file, which the SDK drains and validates.
+    pub async fn inspect_file_retaining_original(
+        &mut self,
+        input: impl AsyncRead,
+        content_type: &str,
+        policy_ref: &str,
+        direction: Direction,
+    ) -> Result<StreamingOutcome, StreamingFailure> {
+        if ContentProfile::from_media_type(content_type) != Some(ContentProfile::File) {
+            return Err(StreamingFailure {
+                kind: ClientError::Protocol.into(),
+                released_output_bytes: 0,
+            });
+        }
+        self.inspect_stream_with_type(
+            input,
+            tokio::io::sink(),
+            (content_type, StreamProfile::RetainedFile),
+            policy_ref,
+            direction,
+            StreamingOptions {
+                output_window_bytes: MAX_BINARY_CHUNK_BYTES as u64,
+                allow_buffered_fallback: false,
+            },
+        )
+        .await
+        .map(|(_, outcome)| outcome)
+    }
+
+    /// Inspects a complete identity-coded file. The caller can forward its
+    /// original bytes after ALLOW. Peers without the unary method use streaming.
+    pub async fn inspect_retained_file(
+        &mut self,
+        body: Bytes,
+        content_type: &str,
+        policy_ref: &str,
+        direction: Direction,
+    ) -> Result<StreamingDecision, StreamingFailure> {
+        let without_output = |error: ClientError| StreamingFailure {
+            kind: error.into(),
+            released_output_bytes: 0,
+        };
+        let start =
+            retained_file_start(content_type, policy_ref, direction).map_err(without_output)?;
+        if body.len() > MAX_RETAINED_FILE_REQUEST_BYTES {
+            return Err(without_output(ClientError::SizeLimit));
+        }
+        let mut request = Request::new(InspectRetainedFileRequest {
+            start: Some(start),
+            body: body.clone(),
+        });
+        request.set_timeout(DEADLINE);
+        let response =
+            match tokio::time::timeout(DEADLINE, self.grpc.inspect_retained_file(request))
+                .await
+                .map_err(|_| without_output(ClientError::Timeout))?
+            {
+                Ok(response) => response.into_inner(),
+                Err(status) if status.code() == Code::Unimplemented => {
+                    return self
+                        .inspect_file_retaining_original(
+                            std::io::Cursor::new(body),
+                            content_type,
+                            policy_ref,
+                            direction,
+                        )
+                        .await
+                        .map(|outcome| outcome.decision);
+                }
+                Err(status) => return Err(without_output(rpc_error(status))),
+            };
+        retained_file_decision(response.complete, &response.policy_version).map_err(without_output)
+    }
+
+    /// Inspects the first 8 KiB or less and streams the original file when
+    /// the server needs the rest. The caller keeps the file until ALLOW.
+    pub async fn inspect_file_with_preview(
+        &mut self,
+        input: impl AsyncRead,
+        content_type: &str,
+        policy_ref: &str,
+        direction: Direction,
+    ) -> Result<StreamingDecision, StreamingFailure> {
+        let without_output = |error: ClientError| StreamingFailure {
+            kind: error.into(),
+            released_output_bytes: 0,
+        };
+        let start =
+            retained_file_start(content_type, policy_ref, direction).map_err(without_output)?;
+        tokio::pin!(input);
+        let mut prefix = Vec::with_capacity(MAX_FILE_PREVIEW_BYTES + 1);
+        let mut bounded = input.as_mut().take((MAX_FILE_PREVIEW_BYTES + 1) as u64);
+        timeout_at(
+            Instant::now() + std::time::Duration::from_secs(30),
+            bounded.read_to_end(&mut prefix),
+        )
+        .await
+        .map_err(|_| without_output(ClientError::Timeout))?
+        .map_err(|error| StreamingFailure {
+            kind: StreamingFailureKind::Input(error),
+            released_output_bytes: 0,
+        })?;
+        let end_of_body = prefix.len() <= MAX_FILE_PREVIEW_BYTES;
+        let prefix = Bytes::from(prefix);
+        let mut request = Request::new(PreviewFileRequest {
+            start: Some(start),
+            prefix: prefix.slice(..prefix.len().min(MAX_FILE_PREVIEW_BYTES)),
+            end_of_body,
+        });
+        request.set_timeout(DEADLINE);
+        match tokio::time::timeout(DEADLINE, self.grpc.preview_file(request))
+            .await
+            .map_err(|_| without_output(ClientError::Timeout))?
+        {
+            Ok(response) => {
+                let response = response.into_inner();
+                match response.result {
+                    Some(preview_file_response::Result::Complete(complete)) => {
+                        let decision =
+                            retained_file_decision(Some(complete), &response.policy_version)
+                                .map_err(without_output)?;
+                        if decision == StreamingDecision::Allow && !end_of_body {
+                            return Err(without_output(ClientError::Protocol));
+                        }
+                        return Ok(decision);
+                    }
+                    Some(preview_file_response::Result::ContinueInspection(_))
+                        if !response.policy_version.is_empty() => {}
+                    _ => return Err(without_output(ClientError::Protocol)),
+                }
+            }
+            Err(status) if status.code() == Code::Unimplemented => {}
+            Err(status) => return Err(without_output(rpc_error(status))),
+        }
+        self.inspect_file_retaining_original(
+            std::io::Cursor::new(prefix).chain(input),
+            content_type,
+            policy_ref,
+            direction,
+        )
+        .await
+        .map(|outcome| outcome.decision)
+    }
+
     async fn inspect_stream_with_type(
         &mut self,
         input: impl AsyncRead,
         output: impl AsyncWrite,
-        content_type: &str,
+        (content_type, profile): (&str, StreamProfile),
         policy_ref: &str,
         direction: Direction,
         options: StreamingOptions,
     ) -> Result<(ProcessingMode, StreamingOutcome), StreamingFailure> {
-        let multipart = content_type != "text/plain";
-        let timeout = if multipart {
+        let timeout = if profile != StreamProfile::Text {
             std::time::Duration::from_secs(30)
         } else {
             DEADLINE
@@ -162,7 +343,14 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let mut progress = Progress::default();
         let result = timeout_at(deadline, async {
-            let (sender, request) = prepare(policy_ref, direction, options, content_type, timeout)?;
+            let (sender, request) = prepare(
+                policy_ref,
+                direction,
+                options,
+                content_type,
+                timeout,
+                profile == StreamProfile::RetainedFile,
+            )?;
             let responses = self
                 .grpc
                 .inspect(request)
@@ -175,7 +363,7 @@ impl Client {
                 input,
                 output,
                 options,
-                multipart,
+                profile,
                 &mut progress,
             )
             .await
@@ -185,7 +373,58 @@ impl Client {
     }
 }
 
+fn retained_file_start(
+    content_type: &str,
+    policy_ref: &str,
+    direction: Direction,
+) -> Result<SessionStart, ClientError> {
+    validate_offer(
+        policy_ref,
+        direction,
+        StreamingOptions {
+            output_window_bytes: MAX_BINARY_CHUNK_BYTES as u64,
+            allow_buffered_fallback: false,
+        },
+        content_type,
+    )?;
+    if ContentProfile::from_media_type(content_type) != Some(ContentProfile::File) {
+        return Err(ClientError::Protocol);
+    }
+    Ok(SessionStart {
+        session_id: Uuid::new_v4().as_bytes().to_vec(),
+        mode: ProcessingMode::Buffered as i32,
+        direction: direction as i32,
+        content_type: content_type.into(),
+        content_encoding: "identity".into(),
+        policy_ref: policy_ref.into(),
+        streaming: None,
+    })
+}
+
+fn retained_file_decision(
+    complete: Option<SessionComplete>,
+    policy_version: &str,
+) -> Result<StreamingDecision, ClientError> {
+    let complete = complete
+        .filter(|complete| !policy_version.is_empty() && complete.observed_action.is_none())
+        .ok_or(ClientError::Protocol)?;
+    match buffered::read_terminal(&complete)? {
+        (Decision::Allow, _) => Ok(StreamingDecision::Allow),
+        (Decision::Block, _) => Ok(StreamingDecision::Block),
+        (Decision::Error, Some(reason)) => Err(ClientError::Inspection(reason)),
+        _ => Err(ClientError::Protocol),
+    }
+}
+
 type RequestStream = Request<ReceiverStream<InspectRequest>>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum StreamProfile {
+    Text,
+    File,
+    RetainedFile,
+    Multipart,
+}
 
 fn prepare(
     policy_ref: &str,
@@ -193,7 +432,37 @@ fn prepare(
     options: StreamingOptions,
     content_type: &str,
     timeout: std::time::Duration,
+    retain_original: bool,
 ) -> Result<(mpsc::Sender<InspectRequest>, RequestStream), ClientError> {
+    validate_offer(policy_ref, direction, options, content_type)?;
+    let content_encoding = "identity";
+    let (sender, receiver) = mpsc::channel(if retain_original { 4 } else { 1 });
+    sender
+        .try_send(message(RequestPayload::Start(SessionStart {
+            session_id: Uuid::new_v4().as_bytes().to_vec(),
+            mode: ProcessingMode::Streaming as i32,
+            direction: direction as i32,
+            content_type: content_type.into(),
+            content_encoding: content_encoding.into(),
+            policy_ref: policy_ref.into(),
+            streaming: Some(WireStreamingOptions {
+                initial_output_credit_bytes: options.output_window_bytes,
+                allow_buffered_fallback: options.allow_buffered_fallback,
+                retain_original,
+            }),
+        })))
+        .map_err(|_| ClientError::Protocol)?;
+    let mut request = Request::new(ReceiverStream::new(receiver));
+    request.set_timeout(timeout);
+    Ok((sender, request))
+}
+
+fn validate_offer(
+    policy_ref: &str,
+    direction: Direction,
+    options: StreamingOptions,
+    content_type: &str,
+) -> Result<(), ClientError> {
     if policy_ref.is_empty()
         || direction == Direction::Unspecified
         || options.output_window_bytes < 4
@@ -212,29 +481,17 @@ fn prepare(
         policy_ref.len() as u64,
         content_type.len() as u64,
         content_encoding.len() as u64,
-    ]) || options.output_window_bytes > LIMITS.output_bytes
+    ]) || options.output_window_bytes
+        > if content_type == "text/plain" {
+            LIMITS.output_bytes
+        } else {
+            MAX_BINARY_CHUNK_BYTES as u64
+        }
     {
         return Err(ClientError::SizeLimit);
     }
 
-    let (sender, receiver) = mpsc::channel(1);
-    sender
-        .try_send(message(RequestPayload::Start(SessionStart {
-            session_id: Uuid::new_v4().as_bytes().to_vec(),
-            mode: ProcessingMode::Streaming as i32,
-            direction: direction as i32,
-            content_type: content_type.into(),
-            content_encoding: content_encoding.into(),
-            policy_ref: policy_ref.into(),
-            streaming: Some(WireStreamingOptions {
-                initial_output_credit_bytes: options.output_window_bytes,
-                allow_buffered_fallback: options.allow_buffered_fallback,
-            }),
-        })))
-        .map_err(|_| ClientError::Protocol)?;
-    let mut request = Request::new(ReceiverStream::new(receiver));
-    request.set_timeout(timeout);
-    Ok((sender, request))
+    Ok(())
 }
 
 #[derive(Default)]
@@ -270,7 +527,7 @@ async fn transfer(
     input: impl AsyncRead,
     output: impl AsyncWrite,
     options: StreamingOptions,
-    multipart: bool,
+    profile: StreamProfile,
     progress: &mut Progress,
 ) -> Result<(ProcessingMode, StreamingOutcome), StreamingFailureKind> {
     let Some(ResponsePayload::Accepted(accepted)) = responses
@@ -313,9 +570,9 @@ async fn transfer(
             },
         ));
     }
-    let mut session = Session::new(accepted, options.output_window_bytes, multipart)?;
+    let mut session = Session::new(accepted, options.output_window_bytes, profile)?;
     tokio::pin!(input, output);
-    let mut buffer = [0_u8; MAX_CHUNK_BYTES];
+    let mut buffer = BytesMut::with_capacity(session.input_chunk_bytes);
     let mut pending_input = None;
     let mut sender_closed = false;
     let terminal = loop {
@@ -353,9 +610,9 @@ async fn transfer(
                     Err(_) => sender_closed = true,
                 }
             },
-            read = input.read(&mut buffer[..read_len]), if can_read_input => {
-                let length = read.map_err(StreamingFailureKind::Input)?;
-                pending_input = Some(session.input_message(&buffer[..length])?);
+            read = read_chunk(input.as_mut(), &mut buffer, read_len, profile == StreamProfile::RetainedFile), if can_read_input => {
+                read.map_err(StreamingFailureKind::Input)?;
+                pending_input = Some(session.input_message(buffer.split().freeze())?);
             }
         }
     };
@@ -370,6 +627,35 @@ async fn transfer(
         Ok(Some(_)) => Err(ClientError::Protocol.into()),
         Err(error) => Err(ClientError::Indeterminate { code: error.code() }.into()),
     }
+}
+
+async fn read_chunk(
+    mut input: Pin<&mut impl AsyncRead>,
+    buffer: &mut BytesMut,
+    limit: usize,
+    coalesce: bool,
+) -> io::Result<()> {
+    buffer.reserve(limit);
+    // Fill the frame with bytes that are already available. Once we have
+    // bytes, return Ready even if the next read is Pending so select cannot
+    // cancel a partially consumed read.
+    poll_fn(|cx| {
+        loop {
+            let remaining = limit - buffer.len();
+            let mut bounded = (&mut *buffer).limit(remaining);
+            match poll_read_buf(input.as_mut(), cx, &mut bounded) {
+                Poll::Ready(Ok(added)) => {
+                    if !coalesce || added == 0 || buffer.len() == limit {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending if !buffer.is_empty() => return Poll::Ready(Ok(())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await
 }
 
 async fn write_output(
@@ -402,6 +688,9 @@ enum Terminal {
 struct Session {
     chunk_bytes: usize,
     input_chunk_bytes: usize,
+    input_window_bytes: u64,
+    input_window_chunks: u64,
+    original_on_allow: bool,
     max_input: u64,
     max_output: u64,
     output_window: u64,
@@ -412,14 +701,14 @@ struct Session {
     acknowledged_output: u64,
     next_output_sequence: u64,
     end_sent: bool,
-    multipart: bool,
+    profile: StreamProfile,
 }
 
 impl Session {
     fn new(
         accepted: SessionAccepted,
         offered_output_window: u64,
-        multipart: bool,
+        profile: StreamProfile,
     ) -> Result<Self, ClientError> {
         let limits = accepted.limits.ok_or(ClientError::Protocol)?;
         let streaming = accepted.streaming.ok_or(ClientError::Protocol)?;
@@ -430,20 +719,37 @@ impl Session {
             || limits.session_timeout_ms == 0
             || streaming.initial_input_credit_chunks == 0
             || streaming.initial_input_credit_bytes == 0
+            || (streaming.original_on_allow && profile != StreamProfile::RetainedFile)
             || !(4..=offered_output_window).contains(&streaming.initial_output_credit_bytes)
         {
             return Err(ClientError::Protocol);
         }
-        let chunk_bytes = MAX_CHUNK_BYTES.min(limits.max_chunk_bytes as usize);
-        let cap = if multipart {
-            MAX_MULTIPART_STREAM_BYTES
-        } else {
+        let chunk_cap = match profile {
+            StreamProfile::Text => MAX_CHUNK_BYTES,
+            StreamProfile::RetainedFile if streaming.original_on_allow => {
+                MAX_RETAINED_FILE_CHUNK_BYTES
+            }
+            _ => MAX_BINARY_CHUNK_BYTES,
+        };
+        let chunk_bytes = chunk_cap.min(limits.max_chunk_bytes as usize);
+        let cap = if profile == StreamProfile::Text {
             MAX_BODY_BYTES
+        } else {
+            MAX_BINARY_STREAM_BYTES
         } as u64;
         Ok(Self {
             chunk_bytes,
             input_chunk_bytes: (chunk_bytes as u64).min(streaming.initial_input_credit_bytes)
                 as usize,
+            input_window_bytes: streaming
+                .initial_input_credit_bytes
+                .min(4 * chunk_bytes as u64),
+            input_window_chunks: if streaming.original_on_allow {
+                u64::from(streaming.initial_input_credit_chunks.min(4))
+            } else {
+                1
+            },
+            original_on_allow: streaming.original_on_allow,
             max_input: limits.max_input_bytes.min(cap),
             max_output: limits.max_output_bytes.min(cap),
             output_window: streaming.initial_output_credit_bytes,
@@ -454,20 +760,26 @@ impl Session {
             acknowledged_output: 0,
             next_output_sequence: 0,
             end_sent: false,
-            multipart,
+            profile,
         })
     }
 
     fn input_credit_available(&self) -> bool {
-        self.sent_bytes == self.consumed_bytes && self.sent_chunks == self.consumed_chunks
+        if !self.original_on_allow {
+            return self.sent_bytes == self.consumed_bytes
+                && self.sent_chunks == self.consumed_chunks;
+        }
+        self.sent_bytes - self.consumed_bytes < self.input_window_bytes
+            && self.sent_chunks - self.consumed_chunks < self.input_window_chunks
     }
 
     fn read_capacity(&self) -> usize {
         self.input_chunk_bytes
+            .min((self.input_window_bytes - (self.sent_bytes - self.consumed_bytes)) as usize)
             .min((self.max_input - self.sent_bytes + 1) as usize)
     }
 
-    fn input_message(&self, data: &[u8]) -> Result<RequestPayload, ClientError> {
+    fn input_message(&self, data: Bytes) -> Result<RequestPayload, ClientError> {
         if data.is_empty() {
             return Ok(RequestPayload::End(ContentEnd {}));
         }
@@ -477,7 +789,7 @@ impl Session {
         Ok(RequestPayload::Chunk(ContentChunk {
             sequence: self.sent_chunks,
             offset: self.sent_bytes,
-            data: data.to_vec(),
+            data,
         }))
     }
 
@@ -505,13 +817,14 @@ impl Session {
 
     fn validate_output(&self, chunk: &OutputChunk, released: u64) -> Result<(), ClientError> {
         let total = released + chunk.data.len() as u64;
-        if (self.sent_chunks == 0 && !self.end_sent)
+        if self.original_on_allow
+            || (self.sent_chunks == 0 && !self.end_sent)
             || chunk.sequence != self.next_output_sequence
             || chunk.data.is_empty()
             || chunk.data.len() > self.chunk_bytes
             || total > self.max_output
             || total - self.acknowledged_output > self.output_window
-            || (!self.multipart && std::str::from_utf8(&chunk.data).is_err())
+            || (self.profile == StreamProfile::Text && std::str::from_utf8(&chunk.data).is_err())
         {
             return Err(ClientError::Protocol);
         }
@@ -538,7 +851,14 @@ impl Session {
             (Action::Allow | Action::Modify, ErrorReason::Unspecified, Some(bytes), None)
                 if self.end_sent
                     && bytes == released
-                    && (action != Action::Allow || bytes == self.sent_bytes) =>
+                    && (action != Action::Modify
+                        || matches!(
+                            self.profile,
+                            StreamProfile::Text | StreamProfile::Multipart
+                        ))
+                    && (action != Action::Allow
+                        || self.original_on_allow
+                        || bytes == self.sent_bytes) =>
             {
                 if action == Action::Allow {
                     StreamingDecision::Allow

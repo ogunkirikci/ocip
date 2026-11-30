@@ -45,15 +45,22 @@ Buffered MVP'nin ağ tanımı `/ocip.v1alpha1.ContentInspectionService/Inspect` 
 | `BUFFERED` | `multipart/form-data; boundary=…` | `identity`, tek düzey form | İzin, blok, ham dosya eşleşmesi ve UTF-8 metin veya JSON alanı maskeleme. |
 | `BUFFERED` | Eksik veya listede bulunmayan tür | `identity` | Desteklenmeyen içerik türü. |
 | `STREAMING` | `text/plain`, charset yok veya `UTF-8` | `identity`, geçerli UTF-8 | Güvenli önek yayımına uygun politikalar için kabul. |
+| `STREAMING` | `application/octet-stream`, `application/pdf`, `application/zip`, somut `image/*`, `audio/*` veya `video/*` türü | `identity`, ham baytlar, en fazla 16 MiB | İstek ve yanıt yönünde izin veya blok. Dosya gövdesi değiştirilmez. |
 | `STREAMING` | `multipart/form-data; boundary=…` | `identity`, tek düzey form, en fazla 16 MiB | İzin, form alanı maskeleme, blok ve ham dosya eşleşmesi. Girdi ve çıktı baytları kademeli aktarılır. |
 | `OBSERVE` | `text/plain`, charset yok veya `UTF-8` | `identity`, geçerli UTF-8 | Kabul. Sunucu varsayımsal kararı bildirir. |
 | Belirtilmemiş veya tanınmayan mod | Herhangi | Herhangi | Geçersiz oturum parametresi. |
 
-Rust referans uygulamasında açıkça istenen `BUFFERED` oturumunun girdi ve çıktı üst sınırı ayrı ayrı 1 MiB (1.048.576 bayt) olur. Düz metin `STREAMING`, `OBSERVE` ve düz metin streaming isteğinden müzakere edilen buffered alternatif 8 KiB girdi sınırını korur. Multipart `STREAMING` için girdi ve çıktı sınırları ayrı ayrı 16 MiB’dır. İstemci her oturum için `SessionAccepted` ile bildirilen etkin sınırları uygular.
+Rust referans uygulamasında açıkça istenen `BUFFERED` oturumunun girdi ve çıktı üst sınırı ayrı ayrı 1 MiB (1.048.576 bayt) olur. Düz metin `STREAMING`, `OBSERVE` ve düz metin streaming isteğinden müzakere edilen buffered alternatif 8 KiB girdi sınırını korur. Ham dosya ve multipart `STREAMING` için girdi ve çıktı sınırları ayrı ayrı 16 MiB’dır. İstemci her oturum için `SessionAccepted` ile bildirilen etkin sınırları uygular.
 
-OCIP istemcisi yönü, modu ve içerik türünü açıkça bildirir. HTTP adaptörü, içerik kodlaması belirtilmemişse `identity` bildirir. Doğrulanmış sıfır baytlık bir HTTP gövdesinde içerik türü yoksa adaptör bunu `text/plain` olarak temsil edebilir. Açıkça belirtilen tür, charset ve kodlama değerleri profil kontrollerinden geçer.
+OCIP istemcisi yönü, modu ve içerik türünü açıkça bildirir. HTTP adaptörü OCIP’e açılmış gövdeyi `identity` olarak bildirir. Doğrulanmış sıfır baytlık bir HTTP gövdesinde içerik türü yoksa adaptör bunu `text/plain` olarak temsil edebilir. Açıkça belirtilen tür, charset ve kodlama değerleri profil kontrollerinden geçer.
 
-Düz metin ve JSON, birleştirilmiş gövde üzerinde UTF-8 olarak doğrulanır. Geçerli bir UTF-8 karakterinin baytları birden fazla içerik parçasına yayılabilir. JSON maskeleme çözülmüş dize değerlerine uygulanır. Nesne anahtarları, sayı gösterimleri ve değiştirilmeyen kaynak bölümleri korunur. Geçersiz veya fazla iç içe JSON, `ERROR/INVALID_CONTENT` döndürür. Ham dosya baytları UTF-8 doğrulamasına tabi değildir. Referans dosya politikası ham bayt eşleşmesiyle bloklayabilir. Ham dosya profili bayt eşleşmesiyle sınırlıdır. [JSON sözleşmesi](https://www.rfc-editor.org/rfc/rfc8259.html) · [`+json` soneki](https://www.rfc-editor.org/rfc/rfc6839.html#section-3.1)
+### HTTP gövde sıkıştırması
+
+ICAP köprüsü ve Envoy enforcement adaptörleri HTTP istek ve yanıtlarında tek bir `gzip` veya `br` içerik kodlamasını açar. OCIP oturumuna açılmış gövde ve `content_encoding=identity` gönderilir. İzin kararında özgün sıkıştırılmış gövde korunur. Değişiklik kararında gövde özgün kodlamayla yeniden sıkıştırılır ve aktarım uzunluğu güncellenir. Gövde özetleri ve değişen yanıtın doğrulayıcıları geçersizleştirilir. [HTTP Content-Encoding](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4)
+
+Tamponlu akışta sıkıştırılmış giriş, açılmış giriş ve yeniden kodlanan çıktı ayrı ayrı 1 MiB ile sınırlıdır. Ham dosya ve multipart akış rotalarında aynı sınırlar 16 MiB’dır ve ara gövdeler geçici dosyalara yazılır. Bozuk ve limit aşan gövdeler hedefe iletilmez. Zincirlenmiş içerik kodlamaları ve sıkıştırılmış gözlem örnekleri kapsam dışındadır.
+
+Düz metin ve JSON, birleştirilmiş gövde üzerinde UTF-8 olarak doğrulanır. Geçerli bir UTF-8 karakterinin baytları birden fazla içerik parçasına yayılabilir. JSON maskeleme çözülmüş dize değerlerine uygulanır. Nesne anahtarları, sayı gösterimleri ve değiştirilmeyen kaynak bölümleri korunur. Geçersiz veya fazla iç içe JSON, `ERROR/INVALID_CONTENT` döndürür. Ham dosya profili keyfi ikili baytları kabul eder ve izin veya blok kararı üretir. Referans sunucu ham bayt eşleşmesini ve ClamAV taramasını destekler. [JSON sözleşmesi](https://www.rfc-editor.org/rfc/rfc8259.html) · [`+json` soneki](https://www.rfc-editor.org/rfc/rfc6839.html#section-3.1)
 
 ### Multipart form yüklemeleri
 
@@ -63,11 +70,33 @@ Düz metin ve JSON, birleştirilmiş gövde üzerinde UTF-8 olarak doğrulanır.
 
 Profil tek düzey, giriş ve çıkış ek metni içermeyen formları destekler. Parça başlıkları `Content-Disposition` ve isteğe bağlı `Content-Type` ile sınırlıdır. Dosya adı için `filename`, karakter kümesi için UTF-8 kullanılır. `_charset_` alanı varsa UTF-8 bildirmelidir. Bozuk veya desteklenmeyen yapıda gövde hedefe iletilmez.
 
-### Büyük multipart formların streaming profili
+### Ham dosya ve multipart streaming
 
-Dosya parçaları, dosyanın tamamı belleğe alınmadan kademeli taranır. Dosya içindeki eşleşmeler parça sınırını aşabilir. Metin ve JSON alanları tek tek tutulur ve alan başına 64 KiB ile sınırlıdır. Tek düzey form, en fazla 128 parça ve parça başlığı başına 8 KiB kuralları geçerlidir. Referans sunucu 1 KiB gRPC parçaları, 2 saniyelik boşta kalma sınırı ve toplam 30 saniyelik oturum bütçesi kullanır.
+Ham dosya ve multipart dosya bölümleri kademeli taranır. Dosya içindeki eşleşmeler akış parçası sınırını aşabilir. Multipart metin ve JSON alanları tek tek tutulur ve alan başına 64 KiB ile sınırlıdır. Tek düzey form, en fazla 128 parça ve parça başlığı başına 8 KiB kuralları geçerlidir. Referans sunucu ikili akışta standart profiller için en fazla 64 KiB gRPC parçası, 2 saniyelik boşta kalma sınırı ve toplam 30 saniyelik oturum bütçesi kullanır. Çıkış parçası boyutu istemcinin sunduğu pencereyle de sınırlıdır. Tamponlu ham dosya profili de en fazla 64 KiB giriş parçası kabul eder.
 
-`Client::inspect_multipart_streaming`, ikili çıktı parçalarını verilen yazıcıya aktarır. Çıktı, geçerli terminal karar ve gRPC `OK` birlikte alınana kadar geçicidir. Gateway adaptörleri bu çıktıyı geçici dosyada tutar, `ALLOW` veya `MODIFY` sonucundan sonra iletir ve `BLOCK` veya hata durumunda atar. `StreamingBlock.sent_output_bytes`, OCIP taşımasına teslim edilen geçici veriyi sayar. Bu sayaç origin’e iletim kanıtı olarak kullanılmaz.
+`Client::inspect_binary_streaming`, ikili çıktı parçalarını verilen yazıcıya aktarır. Multipart için `Client::inspect_multipart_streaming` de kullanılabilir. Çıktı, geçerli terminal karar ve gRPC `OK` birlikte alınana kadar geçicidir. Ağ geçidi adaptörleri bu çıktıyı geçici dosyada tutar, `ALLOW` veya multipart için `MODIFY` sonucundan sonra iletir. `BLOCK` ve hata durumunda dosyayı atar. `StreamingBlock.sent_output_bytes`, OCIP taşımasına teslim edilen geçici veriyi sayar.
+
+Ham dosyanın özgün baytlarını saklayabilen istemci `StreamingOptions.retain_original` ile bunları kullanmayı önerebilir. Sunucu ham dosya profili için `StreamingLimits.original_on_allow` ile onaylarsa `OutputChunk` göndermez ve `ALLOW` durumunda `output_bytes=0` bildirir. Bu modda sunucu 256 KiB’a kadar giriş parçaları ve en fazla dört parça veya 1 MiB’lık giriş penceresi sunabilir. İstemci, kabul mesajındaki sınırlar içinde daha küçük parçalar gönderebilir. İstemci `ContentEnd`, terminal `ALLOW` ve gRPC `OK` doğrulandıktan sonra sakladığı özgün baytları iletebilir. Eski eşlerle, teklif onaylanmadığında standart çıktı akışı kullanılır.
+
+### Tek çağrıda ham dosya denetimi
+
+`InspectRetainedFile`, `identity` kodlamalı ve en fazla 256 KiB boyutlu ham dosya için isteğe bağlı bir unary RPC’dir. İstek, `BUFFERED` modunda ve streaming seçenekleri olmadan bir `SessionStart` ile dosyanın tam baytlarını taşır. Sunucu mTLS kimliğini, yön ve politika yetkisini, boyutu ve oturum kotasını uygular. Yanıt politika sürümüyle birlikte `ALLOW`, `BLOCK` veya `ERROR` taşır. İstemci, `ALLOW` ile gRPC `OK` birlikte doğrulandığında elindeki özgün gövdeyi iletebilir.
+
+Referans sunucu bu RPC’yi ClamAV politikası için sunar. Rust SDK, eş açıkça `UNIMPLEMENTED` döndürdüğünde aynı özgün gövdeyi standart `Inspect` akışıyla denetletir. Tarama hatası, yetki reddi ve süre aşımı doğrudan çağırana döner. Envoy adaptörü, uzunluğu bilinen küçük ham dosyalar için bu çağrıyı seçer. Daha büyük ve uzunluğu bilinmeyen dosyalar ve diğer akış profilleri standart akış yolunu kullanır.
+
+### Yerel ham dosya önizlemesi
+
+`PreviewFile`, `identity` kodlamalı ham dosyanın en fazla 8 KiB’lık başlangıcını taşır. İstek, `BUFFERED` modunda bir `SessionStart`, önek ve öneğin dosyanın tamamını içerip içermediğini bildiren `end_of_body` alanından oluşur. Sunucu mTLS kimliğini, politika yetkisini, yönü, boyutu ve kotayı denetler.
+
+- Kesin bir engelleme kuralı önekte eşleşirse sunucu erken `BLOCK` dönebilir. Önek gövdenin tamamını içerdiğinde `ALLOW` da dönebilir.
+- Sunucu `ContinueInspection` isterse SDK, önek dahil tüm özgün baytları standart `Inspect` akışıyla gönderir. ClamAV politikasıyla eksik dosya her zaman bu yolu kullanır. Tam dosya önizlemesi ClamAV tarafından normal biçimde taranır.
+- SDK, eksik bir önek için gelen `ALLOW` kararını reddeder. Eş `UNIMPLEMENTED` döndürürse tam gövdeyi standart akışla denetletir. Diğer hatalarda ağ geçidi onay alamaz.
+
+Envoy adaptörünün `--file-preview` modu, uygun yükleme ve indirmelerde bu çağrıyı doğrudan OCIP bağlantısında kullanır. Sıkıştırılmış dosyalar ve multipart gövdeleri mevcut denetim yollarını kullanır. [Envoy pilotu](envoy-pilot.md#ham-dosya-streaming-rotaları)
+
+### WebSocket denetim birimi
+
+WebSocket ağ geçidi adaptörü, HTTP/1.1 Upgrade ile HTTP/2 ve HTTP/3 Extended CONNECT için aynı denetim sözleşmesini kullanır. Tam bir veri mesajı bir `BUFFERED Inspect` oturumunda taşınır. Bağlantı kurulumu, çerçeve sınırları, maskeleme ve Ping/Pong/Close ağ geçidinin WebSocket bağlantısına aittir. İstek ve yanıt yönleri sırasıyla istemciden ve origin’den gelen mesajlara uygulanır. Metin ve ikili veri için mevcut profil ve 1 MiB tamponlu gövde sınırı geçerlidir. [Envoy WebSocket pilotu](envoy-pilot.md#websocket-mesaj-denetimi)
 
 ## Buffered kararları
 

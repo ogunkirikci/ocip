@@ -1,6 +1,8 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use ocip_core::inspection::{ContentProfile, InspectionError, MultipartStream, Policy};
+use ocip_core::inspection::{
+    BinaryMatcher, ContentProfile, InspectionError, MultipartStream, Policy,
+};
 use ocip_core::resources::{AdmissionError, ByteLimits, SessionClock, SessionPermit, WorkerStop};
 use ocip_core::session::Decision;
 use ocip_core::streaming::{LiteralStream, OutputCredit, StreamingError};
@@ -17,8 +19,6 @@ use crate::{
     protocol_error, read_message, response, size_limit, status, terminal,
 };
 
-const MAX_OUTPUT_CREDIT: u64 = LIMITS.chunk_bytes;
-
 pub(super) struct Profile {
     pub(super) limits: StreamingLimits,
     transform: Transform,
@@ -29,6 +29,10 @@ pub(super) struct Profile {
 enum Transform {
     Text(LiteralStream<'static>),
     Multipart(MultipartStream<'static>),
+    File {
+        matcher: Option<BinaryMatcher<'static>>,
+        blocked: bool,
+    },
 }
 
 pub(super) fn negotiate(
@@ -48,18 +52,39 @@ pub(super) fn negotiate(
         };
     }
     let options = options.ok_or_else(unsupported)?;
-    let window = options.initial_output_credit_bytes.min(MAX_OUTPUT_CREDIT);
+    let original_on_allow = options.retain_original && *content == ContentProfile::File;
+    let window = options
+        .initial_output_credit_bytes
+        .min(body_limits.chunk_bytes);
     let credit = OutputCredit::new(window).map_err(|_| protocol_error())?;
-    if let ContentProfile::Multipart(boundary) = content {
-        let transform = MultipartStream::new(boundary.clone(), policy, DEMO_PATTERN, body_limits);
+    let binary = match content {
+        ContentProfile::Multipart(boundary) => {
+            let transform =
+                MultipartStream::new(boundary.clone(), policy, DEMO_PATTERN, body_limits);
+            let lookahead = transform.lookahead_bytes();
+            Some((Transform::Multipart(transform), lookahead))
+        }
+        ContentProfile::File => Some((
+            Transform::File {
+                matcher: matches!(policy, Policy::BlockOnMatch)
+                    .then(|| BinaryMatcher::new(DEMO_PATTERN.as_bytes())),
+                blocked: matches!(policy, Policy::Block),
+            },
+            0,
+        )),
+        _ => None,
+    };
+    if let Some((transform, lookahead)) = binary {
+        let input_chunks = if original_on_allow { 4 } else { 1 };
         return Ok(Some(Profile {
             limits: StreamingLimits {
-                max_lookahead_bytes: transform.lookahead_bytes(),
+                max_lookahead_bytes: lookahead,
                 initial_output_credit_bytes: window,
-                initial_input_credit_bytes: body_limits.chunk_bytes,
-                initial_input_credit_chunks: 1,
+                initial_input_credit_bytes: body_limits.chunk_bytes * u64::from(input_chunks),
+                initial_input_credit_chunks: input_chunks,
+                original_on_allow,
             },
-            transform: Transform::Multipart(transform),
+            transform,
             body_limits,
             credit,
         }));
@@ -79,6 +104,7 @@ pub(super) fn negotiate(
         initial_output_credit_bytes: window,
         initial_input_credit_bytes: LIMITS.chunk_bytes,
         initial_input_credit_chunks: 1,
+        original_on_allow: false,
     };
     Ok(Some(Profile {
         limits,
@@ -96,7 +122,7 @@ pub(super) fn run(
     mut scanner: Option<clamd::Scan>,
 ) -> impl Stream<Item = Result<InspectResponse, Status>> + Send {
     async_stream::try_stream! {
-        let Profile { mut transform, body_limits, credit, .. } = profile;
+        let Profile { mut transform, body_limits, credit, limits } = profile;
         let text_output = matches!(transform, Transform::Text(_));
         let mut state = StreamState {
             input_bytes: 0,
@@ -107,13 +133,20 @@ pub(super) fn run(
             credit,
         };
 
+        let profile_input = limits.original_on_allow && scanner.is_some() && clamd::profiling_enabled();
+        let mut input_wait = Duration::ZERO;
         loop {
             let chunk = if state.input_finished {
                 None
             } else {
                 loop {
-                    if let Some(chunk) = state.read(&mut inbound, &mut clock, true).await? {
-                        break Some(chunk);
+                    let started = profile_input.then(Instant::now);
+                    let chunk = state.read(&mut inbound, &mut clock, true).await?;
+                    if let Some(started) = started {
+                        input_wait += started.elapsed();
+                    }
+                    if chunk.is_some() {
+                        break chunk;
                     }
                     if state.input_finished {
                         break None;
@@ -128,8 +161,16 @@ pub(super) fn run(
                     return;
                 }
                 clock.progress(Instant::now()).map_err(deadline_status)?;
+                if limits.original_on_allow {
+                    // ClamAV has consumed the chunk. There is no local
+                    // transform or output to reserve a worker for.
+                    if state.input_chunks.is_multiple_of(2) {
+                        yield state.input_credit();
+                    }
+                    continue;
+                }
             }
-            // This reference transform does bounded work on one 1 KiB chunk.
+            // Do bounded work on one negotiated chunk.
             // The worker slot is released before waiting on transport credit.
             let started = Instant::now();
             let worker = match permit.try_start_worker(started) {
@@ -141,11 +182,21 @@ pub(super) fn run(
                 Err(error) => Err(admission_status(error))?,
             };
             let check = || worker.check(Instant::now());
-            let transformed = match (&mut transform, chunk.as_ref()) {
+            let transformed = match (&mut transform, chunk) {
                 (Transform::Text(transform), Some(chunk)) => transform.push(&chunk.data, check).map(|output| (output.into_bytes(), None)),
                 (Transform::Text(transform), None) => transform.finish(check).map(|completion| (completion.output.into_bytes(), Some((completion.decision, completion.output_bytes)))),
                 (Transform::Multipart(transform), Some(chunk)) => transform.push(&chunk.data, &mut { check }).map(|output| (output, None)).map_err(StreamingError::Inspection),
                 (Transform::Multipart(transform), None) => transform.finish(&mut { check }).map(|(output, decision, bytes)| (output, Some((decision, bytes)))).map_err(StreamingError::Inspection),
+                (Transform::File { matcher, blocked }, Some(chunk)) => check().map(|()| {
+                    *blocked |= matcher.as_mut().is_some_and(|matcher| matcher.push(&chunk.data));
+                    let output = if *blocked || limits.original_on_allow { Vec::new() } else { chunk.data.into() };
+                    (output, None)
+                }).map_err(|stop| StreamingError::Inspection(stop.into())),
+                (Transform::File { blocked, .. }, None) => {
+                    let decision = if *blocked { Decision::Block } else { Decision::Allow };
+                    let output_bytes = if limits.original_on_allow { 0 } else { state.input_bytes };
+                    Ok((Vec::new(), Some((decision, output_bytes))))
+                }
             };
             drop(worker);
             clock.check(Instant::now()).map_err(deadline_status)?;
@@ -193,6 +244,12 @@ pub(super) fn run(
             }
 
             if let Some((decision, output_bytes)) = completion {
+                if profile_input {
+                    eprintln!(
+                        "OCIP_PROFILE grpc bytes={} chunks={} input_wait_us={}",
+                        state.input_bytes, state.input_chunks, input_wait.as_micros(),
+                    );
+                }
                 let detected = if let Some(scan) = scanner.take() {
                     clock.enter_processing(Instant::now()).map_err(deadline_status)?;
                     match scan.finish().await {
@@ -214,10 +271,7 @@ pub(super) fn run(
                 return;
             }
             if !state.input_finished {
-                yield response(inspect_response::Payload::InputCredit(InputCredit {
-                    consumed_bytes: state.input_bytes,
-                    consumed_chunks: state.input_chunks,
-                }));
+                yield state.input_credit();
             }
         }
     }
@@ -242,6 +296,13 @@ struct StreamState {
 }
 
 impl StreamState {
+    fn input_credit(&self) -> InspectResponse {
+        response(inspect_response::Payload::InputCredit(InputCredit {
+            consumed_bytes: self.input_bytes,
+            consumed_chunks: self.input_chunks,
+        }))
+    }
+
     async fn read(
         &mut self,
         inbound: &mut Streaming<InspectRequest>,

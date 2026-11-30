@@ -47,7 +47,7 @@ async fn exchange_over_mtls() {
         ..Default::default()
     };
     let body = |bytes: &[u8]| HttpBody {
-        body: bytes.into(),
+        body: prost::bytes::Bytes::copy_from_slice(bytes),
         end_of_stream: true,
         ..Default::default()
     };
@@ -205,7 +205,7 @@ async fn observation_adapter_uses_directional_policies_without_replying() {
             ..Default::default()
         };
         let body = HttpBody {
-            body: "aéb".as_bytes().to_vec(),
+            body: prost::bytes::Bytes::from_static("aéb".as_bytes()),
             end_of_stream: true,
             ..Default::default()
         };

@@ -1,13 +1,21 @@
 mod wire;
 
-use std::{env, error::Error, fs, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env,
+    error::Error,
+    fs, io,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use ocip_client::{
-    Client, ClientError, Direction, ErrorReason, MAX_MULTIPART_STREAM_BYTES, Outcome,
-    StreamingDecision, StreamingFailureKind,
+    Client, ClientError, ContentEncoding, Direction, EncodingError, ErrorReason,
+    MAX_BINARY_CHUNK_BYTES, MAX_BINARY_STREAM_BYTES, MAX_BUFFERED_BODY_BYTES, Outcome,
+    StreamingDecision, StreamingFailureKind, StreamingOutcome,
 };
 use tokio::{
-    io::{AsyncSeekExt, AsyncWriteExt, BufReader},
+    io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::timeout,
@@ -17,6 +25,7 @@ use wire::{Failure, HttpMessage, Request, Service, Status};
 
 const MAX_CONNECTIONS: usize = 64;
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(45);
+static PROFILE: OnceLock<bool> = OnceLock::new();
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -72,6 +81,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             result = &mut stop => return result.map_err(Into::into),
             accepted = listener.accept() => {
                 let (socket, _) = accepted?;
+                if let Err(error) = socket.set_nodelay(true) {
+                    eprintln!("cannot configure ICAP connection: {error}");
+                    continue;
+                }
                 if let Ok(permit) = connections.clone().try_acquire_owned() {
                     let client = client.clone();
                     let request_policy = request_policy.clone();
@@ -127,12 +140,26 @@ async fn transact(
         Service::Request => (Direction::Request, request_policy),
         Service::Response => (Direction::Response, response_policy),
     };
-    if message.streams_multipart(&request) {
-        return stream_multipart(io, client, &request, &message, policy, direction).await;
+    if message.streams_binary(&request) {
+        if message.is_identity_file() {
+            return stream_file(io, client, &request, &message, policy, direction).await;
+        }
+        return stream_binary(io, client, &request, &message, policy, direction).await;
     }
     let (body, preview_completed) = wire::read_body(io, &request, &message).await?;
+    let mut decoded = Vec::new();
+    let inspected = if request.has_body && message.encoding != ContentEncoding::Identity {
+        message
+            .encoding
+            .decode(body.as_slice(), &mut decoded, MAX_BUFFERED_BODY_BYTES)
+            .await
+            .map_err(encoding_status)?;
+        &decoded
+    } else {
+        &body
+    };
     let outcome = client
-        .inspect_content(&body, message.content_type, policy, direction)
+        .inspect_content(inspected, message.content_type, policy, direction)
         .await
         .map_err(|error| {
             if error == ClientError::Inspection(ErrorReason::InvalidContent) {
@@ -169,6 +196,17 @@ async fn transact(
         }
         Outcome::Block => block(socket, close).await?,
         Outcome::Modify(body) => {
+            let body = if message.encoding == ContentEncoding::Identity {
+                body
+            } else {
+                let mut encoded = Vec::new();
+                message
+                    .encoding
+                    .encode(body.as_slice(), &mut encoded, MAX_BUFFERED_BODY_BYTES)
+                    .await
+                    .map_err(encoding_status)?;
+                encoded
+            };
             let head = message.replacement_head(service, body.len())?;
             wire::http_reply(socket, close, service, &head, Some(&body)).await?;
         }
@@ -176,7 +214,15 @@ async fn transact(
     Ok(!close)
 }
 
-async fn stream_multipart(
+fn encoding_status(error: EncodingError) -> Status {
+    match error {
+        EncodingError::Invalid => Status::BadRequest,
+        EncodingError::SizeLimit => Status::TooLarge,
+        EncodingError::Io(_) => Status::BadGateway,
+    }
+}
+
+async fn stream_binary(
     io: &mut BufReader<TcpStream>,
     client: &mut Client,
     request: &Request,
@@ -184,47 +230,70 @@ async fn stream_multipart(
     policy: &str,
     direction: Direction,
 ) -> Result<bool, Failure> {
-    let mut staged =
-        tokio::fs::File::from_std(tempfile::tempfile().map_err(|_| Status::BadGateway)?);
-    let (input, writer) = tokio::io::duplex(16 * 1024);
-    let (outcome, complete_preview) = {
-        let feed = wire::transfer_body(io, request, message, writer, MAX_MULTIPART_STREAM_BYTES);
-        let inspect = client.inspect_multipart_streaming(
+    let profile = start_profile();
+    let mut staged = staging_file()?;
+    let mut original = None;
+    let (outcome, complete_preview) = if message.encoding != ContentEncoding::Identity {
+        let mut encoded = staging_file()?;
+        let preview = wire::transfer_body(
+            io,
+            request,
+            message,
+            &mut encoded,
+            None,
+            MAX_BINARY_STREAM_BYTES,
+        )
+        .await?;
+        rewind(&mut encoded).await?;
+        let mut decoded = staging_file()?;
+        message
+            .encoding
+            .decode(&mut encoded, &mut decoded, MAX_BINARY_STREAM_BYTES)
+            .await
+            .map_err(encoding_status)?;
+        rewind(&mut decoded).await?;
+        let outcome = client
+            .inspect_binary_streaming(
+                decoded,
+                &mut staged,
+                message.content_type,
+                policy,
+                direction,
+            )
+            .await
+            .map_err(streaming_status)?;
+        original = Some(encoded);
+        (outcome, preview)
+    } else {
+        let (input, writer) = tokio::io::duplex(MAX_BINARY_CHUNK_BYTES);
+        let feed = wire::transfer_body(io, request, message, writer, None, MAX_BINARY_STREAM_BYTES);
+        let inspect = client.inspect_binary_streaming(
             input,
             &mut staged,
             message.content_type,
             policy,
             direction,
         );
-        let finish = |result: Result<_, ocip_client::StreamingFailure>| {
-            result.map_err(|failure| match failure.kind {
-                StreamingFailureKind::Session(ClientError::Inspection(
-                    ErrorReason::InvalidContent,
-                )) => Status::UnsupportedType,
-                StreamingFailureKind::Session(
-                    ClientError::SizeLimit
-                    | ClientError::Rpc {
-                        reason: Some(ocip_client::RpcReason::SizeLimit),
-                        ..
-                    },
-                ) => Status::TooLarge,
-                _ => {
-                    eprintln!("OCIP streaming inspection failed: {:?}", failure.kind);
-                    Status::BadGateway
-                }
-            })
-        };
         tokio::pin!(feed, inspect);
         tokio::select! {
             biased;
             sent = &mut feed => {
                 let preview = sent?;
-                (finish(inspect.await)?, preview)
+                (inspect.await.map_err(streaming_status)?, preview)
             }
-            outcome = &mut inspect => (finish(outcome)?, feed.await?),
+            outcome = &mut inspect => (outcome.map_err(streaming_status)?, feed.await?),
         }
     };
 
+    let inspected = profile.map(|start| start.elapsed());
+    let bytes = outcome.output_bytes;
+    let reply_path = if outcome.decision == StreamingDecision::Allow
+        && (request.allow_204 || complete_preview)
+    {
+        "204"
+    } else {
+        "body"
+    };
     let socket = io.get_mut();
     match outcome.decision {
         StreamingDecision::Block => block(socket, request.close).await?,
@@ -241,20 +310,10 @@ async fn stream_multipart(
             .await?;
         }
         StreamingDecision::Allow | StreamingDecision::Modify => {
-            staged.flush().await.map_err(|_| Status::BadGateway)?;
-            staged.rewind().await.map_err(|_| Status::BadGateway)?;
-            let bytes = outcome.output_bytes as usize;
-            if staged
-                .metadata()
-                .await
-                .map_err(|_| Status::BadGateway)?
-                .len()
-                != bytes as u64
-            {
-                return Err(Status::BadGateway.into());
-            }
+            let decision = outcome.decision;
+            let (staged, bytes) = replay_body(message.encoding, outcome, staged, original).await?;
             let updated;
-            let head = if outcome.decision == StreamingDecision::Modify {
+            let head = if decision == StreamingDecision::Modify {
                 updated = message.replacement_head(request.service, bytes)?;
                 &updated
             } else {
@@ -263,7 +322,169 @@ async fn stream_multipart(
             wire::replay(socket, request.close, request.service, head, staged).await?;
         }
     }
+    record_profile(profile, inspected, bytes, reply_path);
     Ok(!request.close)
+}
+
+async fn stream_file(
+    io: &mut BufReader<TcpStream>,
+    client: &mut Client,
+    request: &Request,
+    message: &HttpMessage<'_>,
+    policy: &str,
+    direction: Direction,
+) -> Result<bool, Failure> {
+    let profile = start_profile();
+    let mut staged = if request.allow_204 {
+        None
+    } else {
+        Some(BufWriter::with_capacity(
+            4 * MAX_BINARY_CHUNK_BYTES,
+            staging_file()?,
+        ))
+    };
+    let (input, writer) = tokio::io::duplex(MAX_BINARY_CHUNK_BYTES);
+    let retained = staged
+        .as_mut()
+        .map(|file| file as &mut (dyn AsyncWrite + Unpin + Send));
+    let (complete_preview, outcome) = tokio::try_join!(
+        wire::transfer_body(
+            io,
+            request,
+            message,
+            writer,
+            retained,
+            MAX_BINARY_STREAM_BYTES
+        ),
+        async {
+            client
+                .inspect_file_retaining_original(input, message.content_type, policy, direction)
+                .await
+                .map_err(|error| streaming_status(error).into())
+        },
+    )?;
+    let inspected = profile.map(|start| start.elapsed());
+    let socket = io.get_mut();
+    let reply_path = match outcome.decision {
+        StreamingDecision::Block => {
+            block(socket, request.close).await?;
+            "block"
+        }
+        StreamingDecision::Allow if request.allow_204 || complete_preview => {
+            wire::reply(
+                socket,
+                Status::NoContent,
+                request.close,
+                "null-body=0",
+                "",
+                b"",
+                None,
+            )
+            .await?;
+            "204"
+        }
+        StreamingDecision::Allow => {
+            let mut staged = staged.ok_or(Status::BadGateway)?;
+            staged.flush().await?;
+            let mut file = staged.into_inner();
+            rewind(&mut file).await?;
+            wire::replay(socket, request.close, request.service, message.raw, file).await?;
+            "body"
+        }
+        StreamingDecision::Modify => return Err(Status::BadGateway.into()),
+    };
+    record_profile(profile, inspected, outcome.output_bytes, reply_path);
+    Ok(!request.close)
+}
+
+fn start_profile() -> Option<Instant> {
+    (*PROFILE.get_or_init(|| env::var_os("OCIP_PROFILE").is_some())).then(Instant::now)
+}
+
+fn record_profile(
+    start: Option<Instant>,
+    inspected: Option<Duration>,
+    bytes: u64,
+    reply_path: &str,
+) {
+    if let (Some(start), Some(inspected)) = (start, inspected) {
+        eprintln!(
+            "OCIP_PROFILE bridge scan_us={} reply_us={} output_bytes={} reply={reply_path}",
+            inspected.as_micros(),
+            (start.elapsed() - inspected).as_micros(),
+            bytes
+        );
+    }
+}
+
+fn staging_file() -> Result<tokio::fs::File, Status> {
+    tempfile::tempfile()
+        .map(tokio::fs::File::from_std)
+        .map_err(|_| Status::BadGateway)
+}
+
+async fn rewind(file: &mut tokio::fs::File) -> Result<(), Status> {
+    file.flush().await.map_err(|_| Status::BadGateway)?;
+    file.rewind()
+        .await
+        .map(|_| ())
+        .map_err(|_| Status::BadGateway)
+}
+
+async fn replay_body(
+    encoding: ContentEncoding,
+    outcome: StreamingOutcome,
+    mut staged: tokio::fs::File,
+    original: Option<tokio::fs::File>,
+) -> Result<(tokio::fs::File, usize), Status> {
+    rewind(&mut staged).await?;
+    if staged
+        .metadata()
+        .await
+        .map_err(|_| Status::BadGateway)?
+        .len()
+        != outcome.output_bytes
+    {
+        return Err(Status::BadGateway);
+    }
+    if let Some(mut encoded) = original {
+        if outcome.decision == StreamingDecision::Allow {
+            rewind(&mut encoded).await?;
+            let bytes = encoded
+                .metadata()
+                .await
+                .map_err(|_| Status::BadGateway)?
+                .len();
+            return Ok((encoded, bytes as usize));
+        }
+        let mut encoded = staging_file()?;
+        let bytes = encoding
+            .encode(staged, &mut encoded, MAX_BINARY_STREAM_BYTES)
+            .await
+            .map_err(encoding_status)?;
+        rewind(&mut encoded).await?;
+        return Ok((encoded, bytes as usize));
+    }
+    Ok((staged, outcome.output_bytes as usize))
+}
+
+fn streaming_status(failure: ocip_client::StreamingFailure) -> Status {
+    match failure.kind {
+        StreamingFailureKind::Session(ClientError::Inspection(ErrorReason::InvalidContent)) => {
+            Status::UnsupportedType
+        }
+        StreamingFailureKind::Session(
+            ClientError::SizeLimit
+            | ClientError::Rpc {
+                reason: Some(ocip_client::RpcReason::SizeLimit),
+                ..
+            },
+        ) => Status::TooLarge,
+        _ => {
+            eprintln!("OCIP streaming inspection failed: {:?}", failure.kind);
+            Status::BadGateway
+        }
+    }
 }
 
 async fn block(socket: &mut TcpStream, close: bool) -> io::Result<()> {

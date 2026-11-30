@@ -2,7 +2,7 @@
 
 #![allow(clippy::result_large_err)] // Tonic handlers return Status directly.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{future::Future, io};
 use std::{path::PathBuf, pin::Pin};
@@ -12,18 +12,21 @@ use ocip_core::authorization::{
     PrincipalConfig, RegistryError,
 };
 use ocip_core::inspection::{
-    ContentProfile, Inspection, InspectionError, LiteralDetector, MAX_BUFFERED_BODY_BYTES,
-    MAX_MULTIPART_STREAM_BYTES, Policy, inspect_profile,
+    BinaryMatcher, ContentProfile, Inspection, InspectionError, LiteralDetector,
+    MAX_BINARY_CHUNK_BYTES, MAX_BINARY_STREAM_BYTES, MAX_BUFFERED_BODY_BYTES,
+    MAX_FILE_PREVIEW_BYTES, MAX_RETAINED_FILE_REQUEST_BYTES, Policy, inspect_profile,
 };
 use ocip_core::resources::{
     Admission, AdmissionError, AdmissionLimits, ByteLimits, DeadlineError, SessionClock, WorkerStop,
 };
 use ocip_core::session::{BufferedSession, Decision, Event, Side};
 use ocip_proto::v1alpha1::{
-    Action, Direction as WireDirection, ErrorReason, InspectRequest, InspectResponse, OutputChunk,
-    ProcessingMode, SessionAccepted, SessionComplete, SessionLimits, SessionStart,
+    Action, ContinueFileInspection, Direction as WireDirection, ErrorReason, InspectRequest,
+    InspectResponse, InspectRetainedFileRequest, InspectRetainedFileResponse, OutputChunk,
+    PreviewFileRequest, PreviewFileResponse, ProcessingMode, SessionAccepted, SessionComplete,
+    SessionLimits, SessionStart,
     content_inspection_service_server::{ContentInspectionService, ContentInspectionServiceServer},
-    inspect_request, inspect_response,
+    inspect_request, inspect_response, preview_file_response,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -53,17 +56,18 @@ const BUFFERED_LIMITS: ByteLimits = ByteLimits {
     output_bytes: MAX_BUFFERED_BODY_BYTES as u64,
     ..LIMITS
 };
-const MULTIPART_LIMITS: ByteLimits = ByteLimits {
-    input_bytes: MAX_MULTIPART_STREAM_BYTES as u64,
-    output_bytes: MAX_MULTIPART_STREAM_BYTES as u64,
+const BINARY_LIMITS: ByteLimits = ByteLimits {
+    chunk_bytes: MAX_BINARY_CHUNK_BYTES as u64,
+    input_bytes: MAX_BINARY_STREAM_BYTES as u64,
+    output_bytes: MAX_BINARY_STREAM_BYTES as u64,
     ..LIMITS
 };
-const MULTIPART_TIMEOUT_MS: u64 = 30_000;
-const MULTIPART_IDLE_MS: u64 = 2_000;
+const BINARY_TIMEOUT_MS: u64 = 30_000;
+const BINARY_IDLE_MS: u64 = 2_000;
 const IDLE_TIMEOUT_MS: u64 = 250;
 const SESSION_TIMEOUT_MS: u64 = 2_000;
 const WORKER_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_MESSAGE_BYTES: usize = 2_048;
+const MAX_MESSAGE_BYTES: usize = ocip_core::inspection::MAX_RETAINED_FILE_CHUNK_BYTES + 1024;
 const MAX_CONNECTIONS: usize = 8;
 const DEMO_PATTERN: &str = "é";
 const CLAMAV_POLICY: &str = "clamav";
@@ -71,9 +75,25 @@ const CLAMAV_POLICY_VERSION: &str = "clamav-v1";
 const MATCH_BLOCK_POLICY: &str = "test-block-on-match";
 const STREAM_BLOCK_POLICY: &str = "test-stream-block";
 
+const DEMO_ADMISSION: AdmissionLimits = AdmissionLimits {
+    global_sessions: 4,
+    sessions_per_tenant: 2,
+    workers: 2,
+    worker_timeout: WORKER_TIMEOUT,
+};
+const CLAMAV_ADMISSION: AdmissionLimits = AdmissionLimits {
+    global_sessions: 48,
+    sessions_per_tenant: 24,
+    workers: 24,
+    worker_timeout: WORKER_TIMEOUT,
+};
+
 struct Rules {
+    peer_identity_cache: Mutex<Option<PeerIdentity>>,
     registry: AuthorizationRegistry,
     clamd_socket: Option<PathBuf>,
+    clamd_file_descriptor: bool,
+    retained_scanner: clamd::RetainedScanner,
     admission: Admission,
     observation_admission: Admission,
 }
@@ -86,15 +106,24 @@ pub struct InspectionService {
 impl InspectionService {
     /// Local conformance profile using synthetic identities and rules.
     pub fn local_demo() -> Result<Self, RegistryError> {
-        Self::with_scan_policy(None)
+        Self::with_scan_policy(None, false)
     }
 
     /// Enables the `clamav` policy for the reference server's demo tenant.
     pub fn with_clamd_socket(socket: PathBuf) -> Result<Self, RegistryError> {
-        Self::with_scan_policy(Some(socket))
+        Self::with_scan_policy(Some(socket), false)
     }
 
-    fn with_scan_policy(clamd_socket: Option<PathBuf>) -> Result<Self, RegistryError> {
+    /// Uses a local file descriptor for retained raw bodies on Linux.
+    #[cfg(target_os = "linux")]
+    pub fn with_clamd_file_descriptor(socket: PathBuf) -> Result<Self, RegistryError> {
+        Self::with_scan_policy(Some(socket), true)
+    }
+
+    fn with_scan_policy(
+        clamd_socket: Option<PathBuf>,
+        clamd_file_descriptor: bool,
+    ) -> Result<Self, RegistryError> {
         let names = [
             "test-allow",
             "test-block",
@@ -132,13 +161,15 @@ impl InspectionService {
         ])?;
         Ok(Self {
             rules: Arc::new(Rules {
+                peer_identity_cache: Mutex::new(None),
                 registry,
                 clamd_socket,
-                admission: Admission::new(AdmissionLimits {
-                    global_sessions: 4,
-                    sessions_per_tenant: 2,
-                    workers: 2,
-                    worker_timeout: WORKER_TIMEOUT,
+                clamd_file_descriptor,
+                retained_scanner: clamd::RetainedScanner::default(),
+                admission: Admission::new(if scan_enabled {
+                    CLAMAV_ADMISSION
+                } else {
+                    DEMO_ADMISSION
                 }),
                 observation_admission: Admission::new(AdmissionLimits {
                     global_sessions: 2,
@@ -187,12 +218,21 @@ impl InspectionService {
             .timeout(Duration::from_millis(500));
         let admission = self.rules.admission.clone();
         let observation_admission = self.rules.observation_admission.clone();
+        // One gateway multiplexes a tenant's sessions over a shared channel.
+        let max_streams = if self.rules.clamd_socket.is_some() {
+            32
+        } else {
+            4
+        };
         let service = ContentInspectionServiceServer::new(self)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         Server::builder()
             .tls_config(tls)?
-            .max_concurrent_streams(Some(4))
+            .max_concurrent_streams(Some(max_streams))
+            .max_frame_size(MAX_MESSAGE_BYTES as u32)
+            .initial_stream_window_size(512 * 1024)
+            .initial_connection_window_size(4 * 1024 * 1024)
             .http2_max_header_list_size(8_192)
             .add_service(service)
             .serve_with_incoming_shutdown(incoming, async move {
@@ -221,25 +261,126 @@ fn demo_allow_principal(tenant: &str) -> PrincipalConfig {
 impl ContentInspectionService for InspectionService {
     type InspectStream = Pin<Box<dyn Stream<Item = Result<InspectResponse, Status>> + Send>>;
 
+    async fn inspect_retained_file(
+        &self,
+        request: Request<InspectRetainedFileRequest>,
+    ) -> Result<Response<InspectRetainedFileResponse>, Status> {
+        let started = Instant::now();
+        let identity = self.rules.peer_identity(&request)?;
+        let principal = self
+            .rules
+            .registry
+            .authenticate_verified_peer(&[identity.as_ref()])
+            .map_err(auth_status)?;
+        let timeout = session_timeout(request.metadata(), BINARY_TIMEOUT_MS)?;
+        let InspectRetainedFileRequest { start, body } = request.into_inner();
+        let start = start.ok_or_else(protocol_error)?;
+        let direction = validate_retained_file_start(&start)?;
+        if body.len() > MAX_RETAINED_FILE_REQUEST_BYTES {
+            return Err(size_limit());
+        }
+        let access = principal
+            .authorize(&start.policy_ref, direction)
+            .map_err(auth_status)?;
+        if access.policy_ref() != CLAMAV_POLICY {
+            return Err(Status::unimplemented(
+                "retained-file RPC is unavailable for this policy",
+            ));
+        }
+        let _permit = self
+            .rules
+            .admission
+            .try_open(access.tenant_ref())
+            .map_err(admission_status)?;
+        let (action, reason) = self
+            .rules
+            .scan_retained_file((started + timeout).into(), &body)
+            .await?;
+        Ok(Response::new(InspectRetainedFileResponse {
+            policy_version: access.policy_version().into(),
+            complete: Some(terminal(action, reason, None)),
+        }))
+    }
+
+    async fn preview_file(
+        &self,
+        request: Request<PreviewFileRequest>,
+    ) -> Result<Response<PreviewFileResponse>, Status> {
+        let started = Instant::now();
+        let identity = self.rules.peer_identity(&request)?;
+        let principal = self
+            .rules
+            .registry
+            .authenticate_verified_peer(&[identity.as_ref()])
+            .map_err(auth_status)?;
+        let timeout = session_timeout(request.metadata(), BINARY_TIMEOUT_MS)?;
+        let PreviewFileRequest {
+            start,
+            prefix,
+            end_of_body,
+        } = request.into_inner();
+        let start = start.ok_or_else(protocol_error)?;
+        let direction = validate_retained_file_start(&start)?;
+        if prefix.len() > MAX_FILE_PREVIEW_BYTES {
+            return Err(size_limit());
+        }
+        let access = principal
+            .authorize(&start.policy_ref, direction)
+            .map_err(auth_status)?;
+        let policy = select_policy(access)?;
+        if matches!(policy, Policy::Mask { .. }) {
+            return Err(status(Code::FailedPrecondition, "UNSUPPORTED_PROFILE"));
+        }
+        let _permit = self
+            .rules
+            .admission
+            .try_open(access.tenant_ref())
+            .map_err(admission_status)?;
+        let decision = if access.policy_ref() == CLAMAV_POLICY {
+            // A truncated file is not a valid substitute for a ClamAV scan.
+            if end_of_body {
+                Some(
+                    self.rules
+                        .scan_retained_file((started + timeout).into(), &prefix)
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else if matches!(policy, Policy::Block)
+            || (matches!(policy, Policy::BlockOnMatch)
+                && BinaryMatcher::new(DEMO_PATTERN.as_bytes()).push(&prefix))
+        {
+            Some((Action::Block, ErrorReason::Unspecified))
+        } else if end_of_body {
+            Some((Action::Allow, ErrorReason::Unspecified))
+        } else {
+            None
+        };
+        let result = match decision {
+            Some((action, reason)) => {
+                preview_file_response::Result::Complete(terminal(action, reason, None))
+            }
+            None => preview_file_response::Result::ContinueInspection(ContinueFileInspection {}),
+        };
+        Ok(Response::new(PreviewFileResponse {
+            policy_version: access.policy_version().into(),
+            result: Some(result),
+        }))
+    }
+
     async fn inspect(
         &self,
         request: Request<Streaming<InspectRequest>>,
     ) -> Result<Response<Self::InspectStream>, Status> {
         let started = Instant::now();
-        let chain = request
-            .peer_certs()
-            .ok_or_else(|| Status::unauthenticated("missing peer certificate"))?;
-        let leaf = chain
-            .first()
-            .ok_or_else(|| Status::unauthenticated("missing peer certificate"))?;
-        let uris = uri_sans(leaf.as_ref())?;
+        let identity = self.rules.peer_identity(&request)?;
         self.rules
             .registry
-            .authenticate_verified_peer(&uris)
+            .authenticate_verified_peer(&[identity.as_ref()])
             .map_err(auth_status)?;
-        let identity = uris[0].to_owned();
         let rules = Arc::clone(&self.rules);
-        let timeout = session_timeout(request.metadata(), MULTIPART_TIMEOUT_MS)?;
+        let timeout = session_timeout(request.metadata(), BINARY_TIMEOUT_MS)?;
         let initial_timeout = timeout.min(Duration::from_millis(SESSION_TIMEOUT_MS));
         let mut inbound = request.into_inner();
 
@@ -256,24 +397,34 @@ impl ContentInspectionService for InspectionService {
                 return;
             };
             let (direction, mode, profile) = validate_start(&start)?;
-            let multipart = mode == ProcessingMode::Streaming && matches!(profile, ContentProfile::Multipart(_));
-            let (limits, timeout, idle_ms) = if multipart {
-                (MULTIPART_LIMITS, timeout, MULTIPART_IDLE_MS)
+            let binary_stream = mode == ProcessingMode::Streaming && profile.supports_binary_streaming();
+            let (limits, timeout, idle_ms) = if binary_stream {
+                let mut limits = BINARY_LIMITS;
+                if profile == ContentProfile::File
+                    && start.streaming.as_ref().is_some_and(|options| options.retain_original)
+                {
+                    limits.chunk_bytes = ocip_core::inspection::MAX_RETAINED_FILE_CHUNK_BYTES as u64;
+                }
+                (limits, timeout, BINARY_IDLE_MS)
             } else if mode == ProcessingMode::Buffered {
-                (BUFFERED_LIMITS, initial_timeout, IDLE_TIMEOUT_MS)
+                let mut buffered = BUFFERED_LIMITS;
+                if profile == ContentProfile::File {
+                    buffered.chunk_bytes = MAX_BINARY_CHUNK_BYTES as u64;
+                }
+                (buffered, initial_timeout, IDLE_TIMEOUT_MS)
             } else {
                 (LIMITS, initial_timeout, IDLE_TIMEOUT_MS)
             };
-            if multipart {
+            if binary_stream {
                 clock = SessionClock::new(started, timeout, Duration::from_millis(idle_ms), None)
                     .ok_or_else(|| Status::internal("invalid session clock"))?;
             }
             let mut session = BufferedSession::with_limits(Side::Server, limits);
             apply(&mut session, Event::Start)?;
-            let principal = rules.registry.authenticate_verified_peer(&[identity.as_str()]).map_err(auth_status)?;
+            let principal = rules.registry.authenticate_verified_peer(&[identity.as_ref()]).map_err(auth_status)?;
             let access = principal.authorize(&start.policy_ref, direction).map_err(auth_status)?;
             let scan_socket = if access.policy_ref() == CLAMAV_POLICY {
-                if mode != ProcessingMode::Buffered && !multipart {
+                if mode != ProcessingMode::Buffered && !binary_stream {
                     Err(status(Code::FailedPrecondition, "UNSUPPORTED_PROFILE"))?;
                 }
                 Some(rules.clamd_socket.as_deref().ok_or_else(|| Status::internal("scanner policy unavailable"))?)
@@ -314,7 +465,9 @@ impl ContentInspectionService for InspectionService {
 
             let mut scanner = if let Some(socket) = scan_socket {
                 clock.enter_processing(Instant::now()).map_err(deadline_status)?;
-                match clamd::Scan::open(socket, (started + timeout).into()).await {
+                let pass_file = rules.clamd_file_descriptor
+                    && streaming.as_ref().is_some_and(|profile| profile.limits.original_on_allow);
+                match clamd::Scan::open(socket, (started + timeout).into(), pass_file).await {
                     Ok(scan) => {
                         clock.progress(Instant::now()).map_err(deadline_status)?;
                         Some(scan)
@@ -345,6 +498,9 @@ impl ContentInspectionService for InspectionService {
                 return;
             }
 
+            // Opaque files have no format validator or replacement policy.
+            // When ClamAV is authoritative, its socket already owns the bytes.
+            let scanner_only = profile == ContentProfile::File && scanner.is_some();
             let mut body = Vec::new();
             loop {
                 let request = read_message(&mut inbound, &clock).await?.ok_or_else(protocol_error)?;
@@ -363,7 +519,9 @@ impl ContentInspectionService for InspectionService {
                                 return;
                             }
                         }
-                        body.extend_from_slice(&chunk.data);
+                        if !scanner_only {
+                            body.extend_from_slice(&chunk.data);
+                        }
                     }
                     Some(inspect_request::Payload::End(_)) => {
                         apply(&mut session, Event::ContentEnd)?;
@@ -377,6 +535,23 @@ impl ContentInspectionService for InspectionService {
                     _ => Err(protocol_error())?,
                 }
                 clock.progress(Instant::now()).map_err(deadline_status)?;
+            }
+
+            if scanner_only {
+                let mut half_closed = false;
+                check_output_control(&mut inbound, &mut session, &mut half_closed).await?;
+                clock.enter_processing(Instant::now()).map_err(deadline_status)?;
+                let result = scanner.take().expect("scanner owns the file").finish().await;
+                check_output_control(&mut inbound, &mut session, &mut half_closed).await?;
+                clock.check(Instant::now()).map_err(deadline_status)?;
+                let (decision, action, reason) = match result {
+                    Ok(false) => (Decision::Allow, Action::Allow, ErrorReason::Unspecified),
+                    Ok(true) => (Decision::Block, Action::Block, ErrorReason::Unspecified),
+                    Err(reason) => (Decision::Error, Action::Error, reason),
+                };
+                apply(&mut session, Event::Complete(decision))?;
+                yield complete(action, reason, None);
+                return;
             }
 
             let worker_start = Instant::now();
@@ -481,6 +656,66 @@ impl ContentInspectionService for InspectionService {
     }
 }
 
+struct PeerIdentity {
+    certificate: Box<[u8]>,
+    uri: Arc<str>,
+}
+
+impl Rules {
+    async fn scan_retained_file(
+        &self,
+        deadline: tokio::time::Instant,
+        body: &[u8],
+    ) -> Result<(Action, ErrorReason), Status> {
+        let socket = self
+            .clamd_socket
+            .as_deref()
+            .ok_or_else(|| Status::internal("scanner policy unavailable"))?;
+        Ok(
+            match self
+                .retained_scanner
+                .scan(socket, deadline, self.clamd_file_descriptor, body)
+                .await
+            {
+                Ok(false) => (Action::Allow, ErrorReason::Unspecified),
+                Ok(true) => (Action::Block, ErrorReason::Unspecified),
+                Err(reason) => (Action::Error, reason),
+            },
+        )
+    }
+
+    fn peer_identity<T>(&self, request: &Request<T>) -> Result<Arc<str>, Status> {
+        let chain = request
+            .peer_certs()
+            .ok_or_else(|| Status::unauthenticated("missing peer certificate"))?;
+        let leaf = chain
+            .first()
+            .ok_or_else(|| Status::unauthenticated("missing peer certificate"))?;
+        // Tonic exposes the peer certificates after mTLS verification. Cache
+        // URI parsing only, using the exact leaf bytes as the key.
+        let certificate = leaf.as_ref();
+        let mut cache = self
+            .peer_identity_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(peer) = cache.as_ref()
+            && peer.certificate.as_ref() == certificate
+        {
+            return Ok(Arc::clone(&peer.uri));
+        }
+        let uris = uri_sans(certificate)?;
+        let [identity] = uris.as_slice() else {
+            return Err(auth_status(AuthorizationError::Unauthenticated));
+        };
+        let uri: Arc<str> = (*identity).into();
+        *cache = Some(PeerIdentity {
+            certificate: certificate.into(),
+            uri: Arc::clone(&uri),
+        });
+        Ok(uri)
+    }
+}
+
 fn uri_sans(leaf: &[u8]) -> Result<Vec<&str>, Status> {
     let invalid = || Status::unauthenticated("invalid certificate identity");
     let (remaining, cert) = parse_x509_certificate(leaf).map_err(|_| invalid())?;
@@ -500,6 +735,17 @@ fn uri_sans(leaf: &[u8]) -> Result<Vec<&str>, Status> {
         }
     }
     Ok(uris)
+}
+
+fn validate_retained_file_start(start: &SessionStart) -> Result<Direction, Status> {
+    let (direction, mode, profile) = validate_start(start)?;
+    if mode != ProcessingMode::Buffered
+        || profile != ContentProfile::File
+        || start.streaming.is_some()
+    {
+        return Err(status(Code::FailedPrecondition, "UNSUPPORTED_PROFILE"));
+    }
+    Ok(direction)
 }
 
 fn validate_start(
@@ -529,8 +775,7 @@ fn validate_start(
         .filter(|profile| {
             mode == ProcessingMode::Buffered
                 || *profile == ContentProfile::PlainText
-                || (mode == ProcessingMode::Streaming
-                    && matches!(profile, ContentProfile::Multipart(_)))
+                || (mode == ProcessingMode::Streaming && profile.supports_binary_streaming())
         })
         .filter(|_| start.content_encoding.eq_ignore_ascii_case("identity"))
         .ok_or_else(|| status(Code::FailedPrecondition, "UNSUPPORTED_PROFILE"))?;

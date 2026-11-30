@@ -61,7 +61,7 @@ fn headers(end_of_stream: bool, values: &[(&str, &str)]) -> HttpHeaders {
 
 fn body(bytes: &[u8], end_of_stream: bool) -> HttpBody {
     HttpBody {
-        body: bytes.to_vec(),
+        body: prost::bytes::Bytes::copy_from_slice(bytes),
         end_of_stream,
         ..Default::default()
     }

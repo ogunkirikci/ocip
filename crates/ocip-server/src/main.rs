@@ -4,11 +4,19 @@ use ocip_server::InspectionService;
 use tokio::net::TcpListener;
 use tonic::transport::{Certificate, Identity};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut runtime = if env::var_os("OCIP_CURRENT_THREAD").is_some_and(|value| value == "1") {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    runtime.enable_all().build()?.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
     let usage = || {
         io::Error::other(
-            "usage: ocip-server <listen-address> <tls-directory> [--clamd-socket <unix-socket>]",
+            "usage: ocip-server <listen-address> <tls-directory> [--clamd-socket <unix-socket> [--clamd-file-descriptor]]",
         )
     };
     let mut args = env::args_os().skip(1);
@@ -24,7 +32,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Some(_) => return Err(usage().into()),
     };
-    if args.next().is_some() {
+    let file_descriptor = match args.next() {
+        None => false,
+        Some(flag) if flag == "--clamd-file-descriptor" && socket.is_some() => true,
+        Some(_) => return Err(usage().into()),
+    };
+    if args.next().is_some() || (file_descriptor && !cfg!(target_os = "linux")) {
         return Err(usage().into());
     }
 
@@ -34,6 +47,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
     let ca = Certificate::from_pem(fs::read(directory.join("ca.pem"))?);
     let service = match socket {
+        #[cfg(target_os = "linux")]
+        Some(socket) if file_descriptor => InspectionService::with_clamd_file_descriptor(socket),
         Some(socket) => InspectionService::with_clamd_socket(socket),
         None => InspectionService::local_demo(),
     }

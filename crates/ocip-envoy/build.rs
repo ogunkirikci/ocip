@@ -53,8 +53,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("invalid Envoy ExternalProcessor.Process signature".into());
     }
 
+    let mut config = tonic_prost_build::Config::new();
+    config.bytes([
+        ".envoy.service.ext_proc.v3.HttpBody.body",
+        ".envoy.service.ext_proc.v3.StreamedBodyResponse.body",
+    ]);
     tonic_prost_build::configure()
         .include_file("envoy_api.rs")
-        .compile_fds(descriptor)?;
+        .compile_fds_with_config(descriptor, config)?;
     Ok(())
 }

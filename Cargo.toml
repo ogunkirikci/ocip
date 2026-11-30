@@ -24,3 +24,6 @@ tokio = "1"
 tokio-stream = "0.1"
 tonic = { version = "=0.14.6", features = ["tls-ring"] }
 uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+lto = "thin"

@@ -28,6 +28,7 @@ class Case:
     marker: bytes
     expected_status: int
     expected_body: Optional[bytes]
+    encoding: str = "identity"
 
     @property
     def label(self):
@@ -262,9 +263,12 @@ def through_squid(args, work, origin, path, icap_port, label, case, service=None
         wait_until(ready, child)
         connection = HTTPConnection("127.0.0.1", port, timeout=bounded_wait or 45)
         try:
+            headers = {"Content-Type": case.content_type}
+            if case.encoding != "identity":
+                headers["Content-Encoding"] = case.encoding
             connection.request(
                 "POST", f"http://127.0.0.1:{origin}/echo",
-                case.body, {"Content-Type": case.content_type},
+                case.body, headers,
             )
             try:
                 response = connection.getresponse()
@@ -284,7 +288,7 @@ def through_squid(args, work, origin, path, icap_port, label, case, service=None
             except IncompleteRead as error:
                 if not read_partial:
                     raise
-                print(f"{label}: incomplete HTTP error page ({len(error.partial)} bytes)", flush=True)
+                print(f"{label}: incomplete HTTP {response.status} response ({len(error.partial)} bytes)", flush=True)
                 received.extend(error.partial)
                 return response.status if response.status >= 400 else None, bytes(received)
             except TimeoutError:

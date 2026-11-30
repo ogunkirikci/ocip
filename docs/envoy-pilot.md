@@ -37,7 +37,7 @@ Beklenen descriptor özeti `559d2ee6b077df244de5a702796b77fb1af97cb4ddd1d8fa9c20
 | HTTP kapsamı | Downstream ve upstream HTTP/1.1. Sınama rotası `POST /inspect` ve buna karşılık gelen uygulama yanıtı. |
 | Ext-proc kapsamı | Envoy → adaptör HTTP/2 gRPC. İstek ve yanıt başlığı `SEND`, iki gövde `BUFFERED`, iki trailer `SKIP`. |
 | OCIP kapsamı | Adaptör → OCIP mTLS. HTTP isteği ve yanıtı için ayrı buffered oturum. |
-| İçerik | `identity` kodlamalı düz metin, JSON, ham dosya ve multipart. Boş gövde ya da tek, geçerli `content-length` ile çerçevelenmiş gövde. [Medya türü ve karar desteği](protocol.md#mod-ve-içerik-desteği) |
+| İçerik | `identity`, `gzip` veya `br` kodlamalı düz metin, JSON, ham dosya ve multipart. Boş gövde ya da tek, geçerli `content-length` ile çerçevelenmiş gövde. [Medya türü ve karar desteği](protocol.md#mod-ve-içerik-desteği) |
 | Boyut | Adaptörün her yön için girdi ve çıktı bütçesi 1 MiB. SDK, OCIP'nin daha düşük etkin sınırını da uygular. |
 | Hata kararı | `failure_mode_allow: false`, gözlem modu kapalı, mod geçişi kapalı ve `ImmediateResponse` etkin. Rota bypass yetkisi vermez. |
 | Süre bütçesi | Envoy `message_timeout` her ext-proc mesajı için 4 saniye. Adaptörün bir OCIP çağrısı için bütçesi en fazla 3 saniye. OCIP sunucu limiti 2 saniye. Envoy rota bütçesi iki yönü ve upstream süresini kapsar. |
@@ -94,6 +94,52 @@ Linux ARM64 doğrulamasında Envoy v1.40.2, pilot imajı ve aynı HTTP testleri 
 Compose örneğindeki `/multipart-stream` ve `/multipart-stream-block` rotaları, HTTP istek gövdesi için Envoy `FULL_DUPLEX_STREAMED` ve ayrı `ocip-envoy --multipart-streaming` adaptörü kullanır. Girdi ve çıktı sınırı 16 MiB’dır. Adaptör, OCIP’nin kararı kesinleşene kadar çıktı parçalarını geçici dosyada tutar. Ağ geçidi upstream başlıklarını daha erken gönderebilir. Dosya baytları yalnızca onaydan sonra iletilir. Gövde dönüşebildiği için Envoy ile upstream arasında uzunluk aktarım sırasında yeniden çerçevelenir ve gövde özetleri kaldırılır. Bu rotalar HTTP isteğindeki yüklemeyi denetler. [Envoy body modları](https://www.envoyproxy.io/docs/envoy/v1.40.0/api-v3/extensions/filters/http/ext_proc/v3/processing_mode.proto)
 
 `bash examples/envoy/smoke.sh`, 1 MiB üzerindeki bir formun maskeleme sonrası dosya baytlarını, dosyanın sonundaki eşleşmeyi ve eksik kapanış sınırını sınar. Engellenen örneklerde origin’in hiçbir gövde öneki almadığını denetler.
+
+## Ham dosya streaming rotaları
+
+`ocip-envoy --file-streaming` bir RPC’de istek veya yanıt gövdesini tarar. Compose örneğindeki `/file-upload` rotası istek için, `/file-download` rotası yanıt için `FULL_DUPLEX_STREAMED` kullanır. Taranan yönde başlık ve trailer modu `SEND` olmalıdır. Profil `identity`, `gzip` ve `br` kodlamalı dosyalarda 16 MiB’a kadar geçerlidir. Adaptör başlığı ve özgün gövdeyi son karara kadar bekletir. Smoke testi her iki yönde temiz dosyaların özgün baytlarını ve geç eşleşmede gövdeden sıfır bayt iletildiğini kontrol eder.
+
+`identity` kodlamalı ham dosyalarda adaptör, Envoy gövde parçalarını OCIP istemcisine doğrudan okutur. Özgün gövde 2 MiB’a kadar bellekte saklanabilir. Bu aşamanın süreç genelindeki bellek bütçesi 32 MiB’dır. Daha büyük dosyalar ve bütçe dolduğunda gelen dosyalar geçici diskte saklanır. Boyutu bilinmeyen gövde bellek sınırını geçtiğinde diske taşınır. İletim son `ALLOW` kararı ve başarılı gRPC kapanışından sonra başlar.
+
+Compose pilotundaki ham dosya adaptörü `--file-preview` ile çalışır. Bu mod, `identity` kodlamalı ham dosyaların ilk 8 KiB’ını doğrudan OCIP’e gönderir. Envoy, erken engellemede veya tam denetim sonunda verilen kararı uygular. Kesin onay gelene kadar dosya gövdesi ağ geçidinde bekler. `--file-streaming` ile ham dosya akışı doğrudan tam denetimle başlar. [Önizleme sözleşmesi](protocol.md#yerel-ham-dosya-önizlemesi)
+
+## WebSocket mesaj denetimi
+
+Compose pilotunda dört Envoy dinleyicisi aynı WebSocket denetim adaptörüne bağlanır.
+
+| Adres | Bağlantı |
+| --- | --- |
+| `127.0.0.1:18080/ws` | HTTP/1.1 Upgrade |
+| `127.0.0.1:18083/ws` | Şifresiz HTTP/2 Extended CONNECT |
+| `127.0.0.1:18084/ws` | TLS üzerinden HTTP/2 Extended CONNECT, ALPN `h2` |
+| `127.0.0.1:18085/ws` (UDP) | QUIC üzerinden HTTP/3 Extended CONNECT, ALPN `h3` |
+
+TLS dinleyicisi `h2` sunan istemcileri kabul eder ve TLS’i Envoy’da sonlandırır. Pilot sertifikası `envoy`, `localhost` ve `127.0.0.1` adlarını kapsar. Yerel istemcinin güven deposuna eklemek için pilot CA sertifikasını Compose çalışırken `docker compose -f examples/envoy/compose.yaml cp origin:/gateway-ca/ca.pem ./envoy-pilot-ca.pem` ile alabilirsin. Envoy adaptöre dahili HTTP/2 üzerinden, adaptör de origin’e HTTP/1.1 WebSocket ile bağlanır. [RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html) · [Envoy HTTP yükseltmeleri](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/http/upgrades) · [Envoy TLS bağlamı](https://www.envoyproxy.io/docs/envoy/v1.40.0/api-v3/extensions/transport_sockets/tls/v3/tls.proto)
+
+Envoy, TLS üzerinden HTTP/2 yanıtlarına `Alt-Svc: h3=":18085"; ma=300` ekler. Compose, `OCIP_ENVOY_H3_PORT` ile farklı bir UDP portu yayımlandığında duyuruyu o porta göre üretir. Tarayıcı `https://localhost:18084/` adresinden duyuruyu alır ve aynı origin’in WebSocket bağlantısı için UDP dinleyicisini kullanabilir. QUIC ve TCP/TLS dinleyicileri aynı pilot sertifikasını kullanır. Envoy QUIC’i sonlandırır ve WebSocket tünelini mevcut dahili HTTP/2 Extended CONNECT rotasından adaptöre iletir. [RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html) · [Envoy HTTP/3 yapılandırması](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/http/http3)
+
+Adaptör parçalanmış veri çerçevelerini tamamlanmış uygulama mesajına dönüştürür ve her mesajı gRPC/mTLS üzerinden ayrı bir OCIP `Inspect` oturumuyla denetler. Bağlantının açılması, HTTP/2 akış kontrolü ve WebSocket çerçevelerinin işlenmesi ağ geçidinde kalır.
+
+| Konu | Pilot davranışı |
+| --- | --- |
+| Yön | İstemci → origin için `REQUEST`, origin → istemci için `RESPONSE` politikası. |
+| Veri | Mesaj başına en fazla 1 MiB. Metin `text/plain`, ikili veri `application/octet-stream` olarak denetlenir. |
+| İzin ve değiştirme | Doğrulanmış `ALLOW` sonrası özgün mesaj iletilir. Uygun metin politikaları `MODIFY` döndürebilir. |
+| Blok ve hata | Bloklanan mesajın hiçbir çerçevesi gönderilmez. Bağlantılar blokta `1008`, denetim hatasında `1011` koduyla kapatılır. |
+| Kontrol çerçeveleri | Ping ve Pong her bağlantıda yerel olarak işlenir. Close karşı bağlantıya aktarılır. |
+| Origin | Adaptör sabit ve özel ağdaki bir `ws://` adresine bağlanır. Alt protokol ve mesaj sıkıştırması bu pilotun kapsamı dışındadır. |
+
+```sh
+cargo run --locked -p ocip-envoy -- --websocket --h2-listen 127.0.0.1:5452 \
+  127.0.0.1:5451 https://127.0.0.1:5443 localhost "$ocip_tls_dir" \
+  test-block-on-match test-block-on-match ws://127.0.0.1:18082/ws
+```
+
+`bash examples/envoy/smoke.sh`, dört dinleyicide de iki yönlü parçalı metin ve ikili veri iletimini, engellemede sıfır veri çerçevesini, Ping/Pong ve Close davranışını ve OCIP kesintisini doğrular. HTTP/2 ve HTTP/3 istemcileri Extended CONNECT ayarının ilan edilmesini, `200` ile açılan tüneli ve 96 KiB’lik parçalı ikili mesajın iki yönde iletilmesini kontrol eder. TCP/TLS testi ALPN ile `h2` seçimini, QUIC testi ise sertifika doğrulamasını ve ALPN ile `h3` seçimini denetler. [HTTP/2 smoke testi](../examples/envoy/websocket_h2.py) · [HTTP/3 smoke testi](../examples/envoy/websocket_h3.py)
+
+`bash examples/envoy/browser-smoke.sh`, Node.js 22+ ve yerel Chrome ile gerçek tarayıcıdaki `WebSocket` API’sini sınar. Chrome yolu `CHROME_BIN` ile ayarlanabilir. Test geçici bir tarayıcı profili açar, pilot sertifikasını açık anahtar özetiyle eşler ve `EnableWebsocketsOverHttp3` özelliğini açar. İlk HTTP/2 yanıtında Alt-Svc başlığını, sonraki istekte `h3` kullanımını ve tüm WebSocket oturumlarının Envoy kayıtlarında HTTP/3 olarak görünmesini kontrol eder. Tarayıcı ve origin sayaçları her iki yönde bloklanan metin ve ikili mesajlardan sıfır veri çerçevesi iletildiğini doğrular. [Tarayıcı smoke testi](../examples/envoy/browser-smoke.sh)
+
+Güvenilir TLS sertifikasıyla çalışan bir pilotta tarayıcı varsayılanlarını sınamak için `node examples/envoy/websocket_browser.mjs https://<pilot-host>:18084 <duyurulan-udp-portu>` komutunu sertifika dosyası argümanı olmadan çalıştır. Bu mod Chrome’un normal TLS doğrulamasını ve varsayılan özellik ayarlarını kullanır. Chrome ağ kaydında her WebSocket’in HTTP/3 `CONNECT` başlıkları aranır. Chrome `157.0.8103.79` kaynak kodunda HTTP/3 WebSocket taşıması varsayılan olarak kapalıdır. [Chrome 157 özellik tanımı](https://chromium.googlesource.com/chromium/src/+/6dc9bc3bdaea5c35ed6d41fceab2f7a3a2227c4f/net/base/features.cc)
 
 ## Gözlem adaptörü
 

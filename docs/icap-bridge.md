@@ -43,12 +43,16 @@ adaptation_access ocip_res allow all
 | `MODIFY` | Düz metin, JSON ve uygun multipart form alanları için ICAP `200` içinde değiştirilmiş gövde ve güncel `Content-Length` döner. Artık geçerli olmayan gövde özetleri ve yanıtın `ETag` başlığı kaldırılır. Ham dosya dönüşümü isteyen politika reddedilir. |
 | `BLOCK` | ICAP `200` içinde boş gövdeli HTTP `403` döner. |
 | OCIP hatası | Geçersiz içerik için ICAP `415`, servis ve politika hataları için ICAP `502` döner. Köprü bağlantıyı kapatır. Kullanıcıya gösterilen HTTP hatasını ağ geçidi üretir. |
-| İçerik ve limitler | `identity` kodlamalı düz metin, JSON, ham dosya ve multipart form gövdeleri. Buffered gövde başına 1 MiB, streaming multipart için 16 MiB, ICAP başlıkları ve birleşik HTTP başlıkları için ayrı 16 KiB, en fazla 64 bağlantı ve işlem başına 45 saniye. [Desteklenen medya türleri](protocol.md#mod-ve-içerik-desteği) |
-| Kapsam dışı | HTTP içerik sıkıştırması, iç içe multipart, arşiv açma, trailer, `ieof` dışındaki chunk uzantıları, tüneller, ICAP bağlantısında TLS, multipart dışındaki akışlı gövdeler ve gözlem modu. Parçalı HTTP yanıtlarında gövde dönüşümü desteklenmez. |
+| İçerik ve limitler | `identity`, `gzip` veya `br` kodlamalı düz metin, JSON, ham dosya ve multipart form gövdeleri. Buffered gövde başına 1 MiB, ham dosya ve multipart streaming için 16 MiB, ICAP başlıkları ve birleşik HTTP başlıkları için ayrı 16 KiB, en fazla 64 bağlantı ve işlem başına 45 saniye. Gövde limitleri hem sıkıştırılmış hem açılmış baytlar için uygulanır. [Desteklenen medya türleri](protocol.md#mod-ve-içerik-desteği) |
+| Kapsam dışı | Zincirlenmiş HTTP içerik kodlamaları, iç içe multipart, köprüde arşiv açma, trailer, `ieof` dışındaki chunk uzantıları, tüneller, ICAP bağlantısında TLS ve gözlem modu. Parçalı HTTP yanıtlarında gövde dönüşümü desteklenmez. |
 
-## Büyük multipart yüklemeleri
+## Büyük ham dosya ve multipart gövdeleri
 
-Bildirilen gövde boyutu 1 MiB’ı aştığında veya boyut bildirilmediğinde, köprü multipart verisini 16 MiB sınırıyla OCIP streaming oturumuna aktarır. Dosya parçaları kademeli taranır. Metin ve JSON alanlarının boyut sınırı 64 KiB’dır. Ağ geçidine dönecek çıktı geçici dosyada bekler. İzin veya değiştirme kararı doğrulandıktan sonra köprü, uygun durumda `204` döner ya da onaylanan baytları ICAP parçalarıyla iletir. Blok veya hata oluştuğunda geçici çıktı atılır.
+Bildirilen gövde boyutu 1 MiB’ı aştığında, boyut bildirilmediğinde veya gövde `gzip` ya da `br` ile kodlandığında köprü ham dosya ve multipart verisini `REQMOD` ve `RESPMOD` yönlerinde 16 MiB sınırıyla OCIP streaming oturumuna aktarır. Sıkıştırılmış gövde önce geçici dosyaya alınır ve sınırlı olarak açılır. Multipart metin ve JSON alanlarının boyut sınırı 64 KiB’dır. Karar doğrulandıktan sonra köprü, uygun durumda `204` döner ya da onaylanan baytları ICAP parçalarıyla iletir. Blok veya hata oluştuğunda geçici çıktı atılır. [ClamAV karşılaştırması](clamav.md#gerçek-icap-karşılaştırması)
+
+`identity` kodlamalı ham dosyada köprü, tarama sürerken özgün baytları geçici dosyada saklar. `204` zaten kullanılabiliyorsa özgün gövde Squid’de kalır. OCIP sunucusu özgün baytların kullanılmasını onaylayan profili müzakere ettiğinde gövdeyi köprüye geri göndermez. Köprü yalnızca geçerli `ALLOW` ve gRPC kapanışından sonra `204` verir ya da saklanan dosyayı oynatır.
+
+Linux’ta köprü, onaylanan geçici dosyayı `sendfile` ile ICAP soketine aktarır. Desteklenmeyen bir dosya veya sokette taşınabilir kopyalama yolu kullanılır. Her iki yol da aynı gövde uzunluğunu ve ICAP çerçevelemesini korur.
 
 ## Davranış eşdeğerliği
 
@@ -64,7 +68,7 @@ Squid 7.8, aynı sentetik HTTP işlemlerini bağımsız RFC 3507 test servisine 
 
 1 MiB üzerindeki multipart için 12, tüm profiller için toplam 52 Squid vakası eşleşti. Büyük formlar yaklaşık 1,25 MiB ikili dosya içeriyordu. İzin ve maskelemede iletilen gövde baytları, geç dosya eşleşmesi ve bozuk kapanışta ise gövdenin engellendiği doğrulandı. Bloklanan veya hata veren REQMOD işlemlerinin origin'e ulaşmadığı da doğrulandı.
 
-Rust entegrasyon testi, gerçek OCIP sunucusu ve mTLS bağlantısıyla doğrudan SDK kararlarını köprünün ICAP yanıtlarına karşı doğrular. Ayrıca preview devamı, değişikliksiz `200`, kalıcı bağlantı, bozuk kapsülleme, geçersiz JSON, eksik multipart kapanışı, 1 MiB sınırı ve OCIP sunucusu kapandıktan sonraki hata davranışını sınar. Squid testi için Python 3.9+, OpenSSL ve ICAP destekli bir Squid çalıştırılabilir dosyası gerekir.
+Rust entegrasyon testi, gerçek OCIP sunucusu ve mTLS bağlantısıyla doğrudan SDK kararlarını köprünün ICAP yanıtlarına karşı doğrular. Preview devamı, değişikliksiz `200`, kalıcı bağlantı, bozuk kapsülleme, geçersiz JSON, eksik multipart kapanışı ve OCIP sunucusu kapandıktan sonraki hata davranışını sınar. Ham dosya vakaları 16 MiB yüklemeyi, uzunluğu bildirilmemiş indirmeyi, geç eşleşmede bloğu ve 16 MiB üzerindeki gövdenin reddini kapsar. Squid testi için Python 3.9+, OpenSSL ve ICAP destekli bir Squid çalıştırılabilir dosyası gerekir.
 
 ```sh
 cargo test --locked -p ocip-icap

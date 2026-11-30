@@ -1,8 +1,8 @@
 use std::{pin::Pin, sync::Arc};
 
 use ocip_client::{
-    Client, ClientError, ContentProfile, Direction, ErrorReason, MAX_BUFFERED_BODY_BYTES, Outcome,
-    RpcReason,
+    Client, ClientError, ContentEncoding, ContentProfile, Direction, EncodingError, ErrorReason,
+    MAX_BUFFERED_BODY_BYTES, Outcome, RpcReason,
 };
 use ocip_core::inspection::is_plain_utf8_media_type;
 use tokio_stream::Stream;
@@ -89,7 +89,7 @@ impl<I: Inspector> ExternalProcessor for BufferedProcessor<I> {
                 // cancel the OCIP RPC without leaving a background job.
                 let result = match state.accept(message) {
                     Ok(Event::Headers(direction)) => Ok(headers_response(direction)),
-                    Ok(Event::Inspect { direction, body, content_type }) => processor.inspect(direction, body, &content_type).await,
+                    Ok(Event::Inspect { direction, body, metadata }) => processor.inspect(direction, body, &metadata).await,
                     Err(error) => Err(error),
                 };
                 let stop = result.is_err();
@@ -115,13 +115,22 @@ impl<I> BufferedProcessor<I> {
         &mut self,
         direction: HttpDirection,
         body: Option<Vec<u8>>,
-        content_type: &str,
+        metadata: &BodyMetadata,
     ) -> Result<EnvoyResponse, Rejection>
     where
         I: Inspector,
     {
-        let bytes = body.as_deref().unwrap_or_default();
-        if is_plain_utf8_media_type(content_type) && std::str::from_utf8(bytes).is_err() {
+        let mut bytes = body.as_deref().unwrap_or_default();
+        let mut decoded = Vec::new();
+        if body.is_some() && metadata.encoding != ContentEncoding::Identity {
+            metadata
+                .encoding
+                .decode(bytes, &mut decoded, MAX_BUFFERED_BODY_BYTES)
+                .await
+                .map_err(encoding_error)?;
+            bytes = &decoded;
+        }
+        if is_plain_utf8_media_type(&metadata.content_type) && std::str::from_utf8(bytes).is_err() {
             return Err(INVALID_CONTENT);
         }
         let (policy, ocip_direction) = match direction {
@@ -130,7 +139,7 @@ impl<I> BufferedProcessor<I> {
         };
         let outcome = self
             .inspector
-            .inspect(bytes, content_type, policy, ocip_direction)
+            .inspect(bytes, &metadata.content_type, policy, ocip_direction)
             .await
             .map_err(inspection_error)?;
         match (body, outcome) {
@@ -139,6 +148,17 @@ impl<I> BufferedProcessor<I> {
             (_, Outcome::Block) => Err(Rejection(StatusCode::Forbidden, "ocip_policy_block")),
             (None, Outcome::Modify(bytes)) if bytes.is_empty() => Ok(headers_response(direction)),
             (Some(_), Outcome::Modify(bytes)) if bytes.len() <= MAX_BUFFERED_BODY_BYTES => {
+                let bytes = if metadata.encoding == ContentEncoding::Identity {
+                    bytes
+                } else {
+                    let mut encoded = Vec::new();
+                    metadata
+                        .encoding
+                        .encode(bytes.as_slice(), &mut encoded, MAX_BUFFERED_BODY_BYTES)
+                        .await
+                        .map_err(encoding_error)?;
+                    encoded
+                };
                 Ok(body_response(direction, body_replacement(direction, bytes)))
             }
             (_, Outcome::Modify(_)) => Err(BAD_RESULT),
@@ -146,12 +166,26 @@ impl<I> BufferedProcessor<I> {
     }
 }
 
+pub(super) fn encoding_error(error: EncodingError) -> Rejection {
+    match error {
+        EncodingError::Invalid => Rejection(StatusCode::BadRequest, "ocip_invalid_encoding"),
+        EncodingError::SizeLimit => TOO_LARGE,
+        EncodingError::Io(_) => BAD_RESULT,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct BodyMetadata {
+    content_type: String,
+    encoding: ContentEncoding,
+}
+
 #[derive(PartialEq, Eq)]
 enum State {
     RequestHeaders,
-    RequestBody(usize, String),
+    RequestBody(usize, BodyMetadata),
     ResponseHeaders,
-    ResponseBody(usize, String),
+    ResponseBody(usize, BodyMetadata),
     Complete,
 }
 
@@ -166,7 +200,7 @@ enum Event {
     Inspect {
         direction: HttpDirection,
         body: Option<Vec<u8>>,
-        content_type: String,
+        metadata: BodyMetadata,
     },
 }
 
@@ -192,26 +226,26 @@ impl State {
             (Self::ResponseHeaders, Some(EnvoyRequest::ResponseHeaders(headers))) => {
                 (HttpDirection::Response, read_headers(headers)?)
             }
-            (Self::RequestBody(length, content_type), Some(EnvoyRequest::RequestBody(body))) => (
+            (Self::RequestBody(length, metadata), Some(EnvoyRequest::RequestBody(body))) => (
                 HttpDirection::Request,
-                MessagePart::End(Some(read_body(body, length)?), content_type),
+                MessagePart::End(Some(read_body(body, length)?), metadata),
             ),
-            (Self::ResponseBody(length, content_type), Some(EnvoyRequest::ResponseBody(body))) => (
+            (Self::ResponseBody(length, metadata), Some(EnvoyRequest::ResponseBody(body))) => (
                 HttpDirection::Response,
-                MessagePart::End(Some(read_body(body, length)?), content_type),
+                MessagePart::End(Some(read_body(body, length)?), metadata),
             ),
             _ => return Err(BAD_FRAMING),
         };
 
         match event {
-            MessagePart::BodyExpected(length, content_type) => {
+            MessagePart::BodyExpected(length, metadata) => {
                 *self = match direction {
-                    HttpDirection::Request => Self::RequestBody(length, content_type),
-                    HttpDirection::Response => Self::ResponseBody(length, content_type),
+                    HttpDirection::Request => Self::RequestBody(length, metadata),
+                    HttpDirection::Response => Self::ResponseBody(length, metadata),
                 };
                 Ok(Event::Headers(direction))
             }
-            MessagePart::End(body, content_type) => {
+            MessagePart::End(body, metadata) => {
                 *self = match direction {
                     HttpDirection::Request => Self::ResponseHeaders,
                     HttpDirection::Response => Self::Complete,
@@ -219,7 +253,7 @@ impl State {
                 Ok(Event::Inspect {
                     direction,
                     body,
-                    content_type,
+                    metadata,
                 })
             }
         }
@@ -227,8 +261,8 @@ impl State {
 }
 
 enum MessagePart {
-    BodyExpected(usize, String),
-    End(Option<Vec<u8>>, String),
+    BodyExpected(usize, BodyMetadata),
+    End(Option<Vec<u8>>, BodyMetadata),
 }
 
 fn read_headers(headers: HttpHeaders) -> Result<MessagePart, Rejection> {
@@ -254,17 +288,17 @@ fn read_headers(headers: HttpHeaders) -> Result<MessagePart, Rejection> {
         .or_else(|| headers.end_of_stream.then_some("text/plain"))
         .filter(|value| ContentProfile::from_media_type(value).is_some())
         .ok_or(BAD_PROFILE)?;
-    if content_encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity")) {
-        return Err(BAD_PROFILE);
-    }
+    let encoding = ContentEncoding::from_header(content_encoding).ok_or(BAD_PROFILE)?;
+    let metadata = BodyMetadata {
+        content_type: content_type.into(),
+        encoding,
+    };
     let length = length
         .map(|value| read_length(value, MAX_BUFFERED_BODY_BYTES))
         .transpose()?;
     match (headers.end_of_stream, length) {
-        (true, None | Some(0)) => Ok(MessagePart::End(None, content_type.into())),
-        (false, Some(length)) if length > 0 => {
-            Ok(MessagePart::BodyExpected(length, content_type.into()))
-        }
+        (true, None | Some(0)) => Ok(MessagePart::End(None, metadata)),
+        (false, Some(length)) if length > 0 => Ok(MessagePart::BodyExpected(length, metadata)),
         _ => Err(BAD_FRAMING),
     }
 }
@@ -315,7 +349,7 @@ fn read_body(body: HttpBody, length: usize) -> Result<Vec<u8>, Rejection> {
     {
         return Err(BAD_FRAMING);
     }
-    Ok(body.body)
+    Ok(body.body.into())
 }
 
 fn headers_response(direction: HttpDirection) -> EnvoyResponse {

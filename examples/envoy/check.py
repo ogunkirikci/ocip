@@ -6,20 +6,25 @@ import http.client
 import json
 import socket
 import time
+from gzip import compress as gzip_compress, decompress as gzip_decompress
+import brotli
 
 
 ORIGINAL = "aéb".encode()
 REPLY = "réply".encode()
 
 
-def post(host, path, case, data=ORIGINAL, content_type="text/plain"):
+def post(host, path, case, data=ORIGINAL, content_type="text/plain", encoding=None):
     conn = http.client.HTTPConnection(host, 18080, timeout=45)
     try:
-        conn.request("POST", path, data, {
+        request_headers = {
             "content-type": content_type,
             "digest": "sha-256=synthetic",
             "x-pilot-case": case,
-        })
+        }
+        if encoding:
+            request_headers["content-encoding"] = encoding
+        conn.request("POST", path, data, request_headers)
         result = conn.getresponse()
         headers = {key.lower(): value for key, value in result.getheaders()}
         payload = bytearray()
@@ -140,6 +145,85 @@ def streaming_upload(envoy, origin):
     print("Verified streamed multipart masking, late file block, and truncated form in Envoy")
 
 
+def streaming_file(envoy, origin):
+    raw = b"\x00\xff" * (640 * 1024)
+    media = "application/octet-stream"
+    for suffix, verdict, expected in ((b"clean", "clean", 200), ("é".encode(), "detected", 403)):
+        case = f"file-upload-{verdict}"
+        body = raw + suffix
+        status, _, payload = post(envoy, "/file-upload", case, body, media)
+        assert (status, payload) == (expected, REPLY if expected == 200 else b""), (case, status, payload[:100])
+        if expected == 200:
+            assert_origin(origin, case, body, "sha-256=synthetic")
+        else:
+            assert seen(origin, case) is None
+
+        with socket.create_connection((envoy, 18080), timeout=45) as conn:
+            conn.sendall(f"GET /file-download?{verdict} HTTP/1.1\r\nHost: pilot\r\nConnection: close\r\n\r\n".encode())
+            response = http.client.HTTPResponse(conn)
+            response.begin()
+            payload = response.read()
+            assert (response.status, payload) == (expected, body if expected == 200 else b""), (
+                verdict, response.status, len(payload), payload[:50]
+            )
+    for suffix, verdict, expected in ((b"clean", "clean", 200), ("é".encode(), "detected", 403)):
+        case = f"file-preview-{verdict}"
+        preview_body = b"small file " + suffix
+        status, _, payload = post(envoy, "/file-upload", case, preview_body, media)
+        assert (status, payload) == (expected, REPLY if expected == 200 else b""), (case, status)
+        if expected == 200:
+            assert_origin(origin, case, preview_body, "sha-256=synthetic")
+        else:
+            assert seen(origin, case) is None
+    print("Verified exact clean file bytes and zero blocked file bytes for both Envoy directions")
+
+
+def encoded_bodies(envoy, origin):
+    for encoding, compress, decompress in (
+        ("gzip", lambda body: gzip_compress(body, mtime=0), gzip_decompress),
+        ("br", brotli.compress, brotli.decompress),
+    ):
+        case = f"{encoding}-modify"
+        status, headers, body = post(envoy, "/inspect", case, compress(ORIGINAL), encoding=encoding)
+        assert status == 200 and headers["content-encoding"] == encoding, (case, status, headers)
+        assert int(headers["content-length"]) == len(body)
+        assert decompress(body) == b"rXply" and "digest" not in headers and "etag" not in headers
+        record = seen(origin, case)
+        assert record["encoding"] == encoding and record["digest"] is None
+        assert decompress(base64.b64decode(record["body"])) == b"aXb"
+
+        for verdict, suffix, expected in (("clean", b"clean", 200), ("detected", "é".encode(), 403)):
+            encoded = compress(b"\x00\xff" * (640 * 1024) + suffix)
+            case = f"{encoding}-file-{verdict}"
+            status, _, body = post(envoy, "/file-upload", case, encoded, "application/octet-stream", encoding)
+            assert (status, body) == (expected, REPLY if expected == 200 else b""), (case, status, body[:60])
+            if expected == 200:
+                assert_origin(origin, case, encoded, "sha-256=synthetic")
+            else:
+                assert seen(origin, case) is None
+            conn = http.client.HTTPConnection(envoy, 18080, timeout=45)
+            try:
+                conn.request("GET", f"/file-download?{verdict}&{encoding}")
+                response = conn.getresponse()
+                payload = response.read()
+                assert response.status == expected and payload == (encoded if expected == 200 else b""), (
+                    case, response.status, len(payload)
+                )
+                if expected == 200:
+                    assert response.getheader("content-encoding") == encoding
+            finally:
+                conn.close()
+
+        for suffix, encoded, expected in (
+            ("broken", compress(ORIGINAL)[:-1], 400),
+            ("too-large", compress(b"x" * (1024 * 1024 + 1)), 413),
+        ):
+            case = f"{encoding}-{suffix}"
+            status, _, _ = post(envoy, "/inspect", case, encoded, encoding=encoding)
+            assert status == expected and seen(origin, case) is None, (case, status)
+    print("Verified gzip and br modification, exact file replay, late block, malformed coding and decoded limits")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--envoy", default="envoy")
@@ -150,6 +234,8 @@ def main():
     if args.scenario == "decisions":
         decisions(args.envoy, args.origin)
         streaming_upload(args.envoy, args.origin)
+        streaming_file(args.envoy, args.origin)
+        encoded_bodies(args.envoy, args.origin)
         return
 
     status, _, payload = post(args.envoy, "/inspect", args.scenario)

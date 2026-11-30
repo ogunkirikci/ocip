@@ -5,10 +5,21 @@ use std::ops::Range;
 mod json;
 mod multipart;
 
-pub use multipart::{MAX_MULTIPART_STREAM_BYTES, MultipartBoundary, MultipartStream};
+pub use multipart::{MultipartBoundary, MultipartStream};
 
 /// Maximum buffered input and output per inspection session.
 pub const MAX_BUFFERED_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum streamed file or multipart body per inspection session.
+pub const MAX_BINARY_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum binary frame payload in the reference implementation.
+pub const MAX_BINARY_CHUNK_BYTES: usize = 64 * 1024;
+/// Larger input frames for raw files whose gateway retains the original.
+pub const MAX_RETAINED_FILE_CHUNK_BYTES: usize = 256 * 1024;
+/// Wire limit for the unary retained-file operation.
+pub const MAX_RETAINED_FILE_REQUEST_BYTES: usize = 256 * 1024;
+/// Wire limit for the raw-file preview.
+pub const MAX_FILE_PREVIEW_BYTES: usize = 8 * 1024;
+pub const MAX_MULTIPART_STREAM_BYTES: usize = MAX_BINARY_STREAM_BYTES;
 
 use crate::resources::{ByteLimits, WorkerStop};
 use crate::session::Decision;
@@ -53,6 +64,10 @@ pub enum ContentProfile {
 }
 
 impl ContentProfile {
+    pub fn supports_binary_streaming(&self) -> bool {
+        matches!(self, Self::File | Self::Multipart(_))
+    }
+
     pub fn from_media_type(value: &str) -> Option<Self> {
         if is_plain_utf8_media_type(value) {
             return Some(Self::PlainText);
@@ -98,6 +113,37 @@ impl ContentProfile {
             Self::Multipart(boundary) => boundary.validates_replacement(original, replacement),
             _ => self.validates(replacement),
         }
+    }
+}
+
+/// Matches a byte pattern across chunk boundaries while retaining only its
+/// possible prefix between calls.
+pub struct BinaryMatcher<'a> {
+    pattern: &'a [u8],
+    tail: Vec<u8>,
+}
+
+impl<'a> BinaryMatcher<'a> {
+    pub fn new(pattern: &'a [u8]) -> Self {
+        Self {
+            pattern,
+            tail: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> bool {
+        self.tail.extend_from_slice(chunk);
+        let matched = memchr::memmem::find(&self.tail, self.pattern).is_some();
+        let discard = self
+            .tail
+            .len()
+            .saturating_sub(self.pattern.len().saturating_sub(1));
+        self.tail.drain(..discard);
+        matched
+    }
+
+    pub fn reset(&mut self) {
+        self.tail.clear();
     }
 }
 

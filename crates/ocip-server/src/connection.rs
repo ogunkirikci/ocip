@@ -19,6 +19,9 @@ pub(crate) fn limited(
     TcpListenerStream::new(listener).filter_map(move |incoming| match incoming {
         Ok(socket) => {
             let permit = Arc::clone(&permits).try_acquire_owned().ok()?;
+            if let Err(error) = socket.set_nodelay(true) {
+                return Some(Err(error));
+            }
             Some(Ok(Connection {
                 socket,
                 _permit: permit,
@@ -58,6 +61,18 @@ impl AsyncWrite for Connection {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.get_mut().socket).poll_write(context, bytes)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().socket).poll_write_vectored(context, buffers)
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {

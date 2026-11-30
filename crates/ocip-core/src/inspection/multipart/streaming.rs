@@ -4,12 +4,11 @@ use super::{
     BAD_FORM, MAX_PART_HEADERS, MAX_PARTS, MultipartBoundary, PartKind, append, trim_padding,
 };
 use crate::inspection::{
-    Inspection, InspectionError, LiteralDetector, Policy, inspect_buffered, json,
+    BinaryMatcher, Inspection, InspectionError, LiteralDetector, Policy, inspect_buffered, json,
 };
 use crate::resources::{ByteLimits, WorkerStop};
 use crate::session::Decision;
 
-pub const MAX_MULTIPART_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FIELD_BYTES: usize = 64 * 1024;
 
 enum State {
@@ -29,7 +28,7 @@ pub struct MultipartStream<'a> {
     policy: Policy<'a>,
     pattern: &'a str,
     limits: ByteLimits,
-    file_tail: Vec<u8>,
+    file_matcher: BinaryMatcher<'a>,
     part_started: bool,
     blocked: bool,
     changed: bool,
@@ -51,7 +50,7 @@ impl<'a> MultipartStream<'a> {
             policy,
             pattern,
             limits,
-            file_tail: Vec::new(),
+            file_matcher: BinaryMatcher::new(pattern.as_bytes()),
             part_started: false,
             blocked: matches!(policy, Policy::Block),
             changed: false,
@@ -163,7 +162,7 @@ impl<'a> MultipartStream<'a> {
                         }
                         self.part_data(kind, newline - 1, &mut output, checkpoint)?;
                         self.copy_pending(2, &mut output)?;
-                        self.file_tail.clear();
+                        self.file_matcher.reset();
                         self.state = State::Boundary;
                     } else if kind == PartKind::File {
                         let count = self.pending.len().saturating_sub(marker.len() + 1);
@@ -216,12 +215,7 @@ impl<'a> MultipartStream<'a> {
             }
             PartKind::File => {
                 if matches!(self.policy, Policy::BlockOnMatch) && count != 0 {
-                    self.file_tail.extend_from_slice(data);
-                    self.blocked |=
-                        memmem::find(&self.file_tail, self.pattern.as_bytes()).is_some();
-                    let keep = self.pattern.len().saturating_sub(1);
-                    let discard = self.file_tail.len().saturating_sub(keep);
-                    self.file_tail.drain(..discard);
+                    self.blocked |= self.file_matcher.push(data);
                 }
                 Inspection::Allow
             }

@@ -30,6 +30,20 @@ enum Peer {
 impl ContentInspectionService for Peer {
     type InspectStream = Pin<Box<dyn Stream<Item = Result<InspectResponse, Status>> + Send>>;
 
+    async fn preview_file(
+        &self,
+        _: Request<ocip_proto::v1alpha1::PreviewFileRequest>,
+    ) -> Result<Response<ocip_proto::v1alpha1::PreviewFileResponse>, Status> {
+        Err(Status::unimplemented("streaming fixture"))
+    }
+
+    async fn inspect_retained_file(
+        &self,
+        _: Request<ocip_proto::v1alpha1::InspectRetainedFileRequest>,
+    ) -> Result<Response<ocip_proto::v1alpha1::InspectRetainedFileResponse>, Status> {
+        Err(Status::unimplemented("streaming fixture"))
+    }
+
     async fn inspect(
         &self,
         request: Request<Streaming<InspectRequest>>,
@@ -58,6 +72,7 @@ impl ContentInspectionService for Peer {
                     initial_output_credit_bytes: 4,
                     initial_input_credit_bytes: 4,
                     initial_input_credit_chunks: 1,
+                    original_on_allow: false,
                 }),
             }));
             let RequestPayload::Chunk(chunk) = next(&mut inbound).await else {
@@ -189,6 +204,7 @@ async fn run(peer: Peer, output: impl AsyncWrite) -> Result<StreamingOutcome, St
         options,
         "text/plain",
         DEADLINE,
+        false,
     )
     .unwrap();
     let mut client = ContentInspectionServiceClient::new(ContentInspectionServiceServer::new(peer));
@@ -202,7 +218,7 @@ async fn run(peer: Peer, output: impl AsyncWrite) -> Result<StreamingOutcome, St
             "aéb".as_bytes(),
             output,
             options,
-            false,
+            StreamProfile::Text,
             &mut progress,
         ),
     )
@@ -329,6 +345,20 @@ struct BufferedPeer {
 impl ContentInspectionService for BufferedPeer {
     type InspectStream = Pin<Box<dyn Stream<Item = Result<InspectResponse, Status>> + Send>>;
 
+    async fn preview_file(
+        &self,
+        _: Request<ocip_proto::v1alpha1::PreviewFileRequest>,
+    ) -> Result<Response<ocip_proto::v1alpha1::PreviewFileResponse>, Status> {
+        Err(Status::unimplemented("streaming fixture"))
+    }
+
+    async fn inspect_retained_file(
+        &self,
+        _: Request<ocip_proto::v1alpha1::InspectRetainedFileRequest>,
+    ) -> Result<Response<ocip_proto::v1alpha1::InspectRetainedFileResponse>, Status> {
+        Err(Status::unimplemented("streaming fixture"))
+    }
+
     async fn inspect(
         &self,
         request: Request<Streaming<InspectRequest>>,
@@ -410,6 +440,7 @@ async fn run_buffered_offer(
         options,
         "text/plain",
         DEADLINE,
+        false,
     )
     .unwrap();
     let mut client = ContentInspectionServiceClient::new(ContentInspectionServiceServer::new(peer));
@@ -423,7 +454,7 @@ async fn run_buffered_offer(
             input,
             output,
             options,
-            false,
+            StreamProfile::Text,
             &mut progress,
         ),
     )

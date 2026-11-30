@@ -1,5 +1,5 @@
 mod streaming;
-pub use streaming::{MAX_MULTIPART_STREAM_BYTES, MultipartStream};
+pub use streaming::MultipartStream;
 
 use std::ops::Range;
 

@@ -2,9 +2,12 @@ use std::{io, str, sync::LazyLock};
 
 use http::Uri;
 use httparse::{EMPTY_HEADER, Header};
-use ocip_client::{ContentProfile, MAX_BUFFERED_BODY_BYTES, MAX_MULTIPART_STREAM_BYTES};
+use ocip_client::{
+    ContentEncoding, ContentProfile, MAX_BINARY_CHUNK_BYTES, MAX_BINARY_STREAM_BYTES,
+    MAX_BUFFERED_BODY_BYTES,
+};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 
@@ -279,6 +282,7 @@ pub async fn read_encapsulated(
 pub struct HttpMessage<'a> {
     pub raw: &'a [u8],
     pub content_type: &'a str,
+    pub encoding: ContentEncoding,
     profile: ContentProfile,
     fields: Vec<Header<'a>>,
     length: Option<usize>,
@@ -350,13 +354,10 @@ impl<'a> HttpMessage<'a> {
             .ok_or(Status::UnsupportedType)?;
         let profile =
             ContentProfile::from_media_type(content_type).ok_or(Status::UnsupportedType)?;
-        if single_header(&fields, "content-encoding")?
-            .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
-        {
-            return Err(Status::UnsupportedType);
-        }
-        let limit = if matches!(profile, ContentProfile::Multipart(_)) {
-            MAX_MULTIPART_STREAM_BYTES
+        let encoding = ContentEncoding::from_header(single_header(&fields, "content-encoding")?)
+            .ok_or(Status::UnsupportedType)?;
+        let limit = if profile.supports_binary_streaming() {
+            MAX_BINARY_STREAM_BYTES
         } else {
             MAX_BUFFERED_BODY_BYTES
         };
@@ -367,6 +368,7 @@ impl<'a> HttpMessage<'a> {
         Ok(Self {
             raw,
             content_type,
+            encoding,
             profile,
             fields,
             length,
@@ -375,12 +377,17 @@ impl<'a> HttpMessage<'a> {
         })
     }
 
-    pub fn streams_multipart(&self, request: &Request) -> bool {
+    pub fn streams_binary(&self, request: &Request) -> bool {
         request.has_body
-            && matches!(self.profile, ContentProfile::Multipart(_))
-            && self
-                .length
-                .is_none_or(|length| length > MAX_BUFFERED_BODY_BYTES)
+            && self.profile.supports_binary_streaming()
+            && (self.encoding != ContentEncoding::Identity
+                || self
+                    .length
+                    .is_none_or(|length| length > MAX_BUFFERED_BODY_BYTES))
+    }
+
+    pub fn is_identity_file(&self) -> bool {
+        self.profile == ContentProfile::File && self.encoding == ContentEncoding::Identity
     }
 
     pub fn replacement_head(&self, service: Service, length: usize) -> Result<Vec<u8>, Status> {
@@ -447,9 +454,19 @@ pub async fn read_body(
     message: &HttpMessage<'_>,
 ) -> Result<(Vec<u8>, bool), Failure> {
     let mut body = Vec::new();
-    let preview_completed =
-        transfer_body(io, request, message, &mut body, MAX_BUFFERED_BODY_BYTES).await?;
-    if message.profile == ContentProfile::PlainText && !message.profile.validates(&body) {
+    let preview_completed = transfer_body(
+        io,
+        request,
+        message,
+        &mut body,
+        None,
+        MAX_BUFFERED_BODY_BYTES,
+    )
+    .await?;
+    if message.encoding == ContentEncoding::Identity
+        && message.profile == ContentProfile::PlainText
+        && !message.profile.validates(&body)
+    {
         return Err(Status::UnsupportedType.into());
     }
     Ok((body, preview_completed))
@@ -460,6 +477,7 @@ pub async fn transfer_body(
     request: &Request,
     message: &HttpMessage<'_>,
     mut output: impl AsyncWrite + Unpin,
+    mut retained: Option<&mut (dyn AsyncWrite + Unpin + Send)>,
     limit: usize,
 ) -> Result<bool, Failure> {
     if !request.has_body {
@@ -467,7 +485,8 @@ pub async fn transfer_body(
     }
     let mut length = 0;
     let preview_completed = if let Some(preview) = request.preview {
-        let complete = read_chunks(io, &mut output, &mut length, preview, true).await?;
+        let complete =
+            read_chunks(io, &mut output, &mut retained, &mut length, preview, true).await?;
         if !complete {
             if message.length.is_some_and(|declared| declared < length) {
                 return Err(Status::BadRequest.into());
@@ -482,11 +501,11 @@ pub async fn transfer_body(
                 None,
             )
             .await?;
-            read_chunks(io, &mut output, &mut length, limit, false).await?;
+            read_chunks(io, &mut output, &mut retained, &mut length, limit, false).await?;
         }
         complete
     } else {
-        read_chunks(io, &mut output, &mut length, limit, false).await?;
+        read_chunks(io, &mut output, &mut retained, &mut length, limit, false).await?;
         false
     };
     if message.length.is_some_and(|declared| declared != length) {
@@ -498,12 +517,13 @@ pub async fn transfer_body(
 async fn read_chunks(
     io: &mut BufReader<TcpStream>,
     output: &mut (impl AsyncWrite + Unpin),
+    retained: &mut Option<&mut (dyn AsyncWrite + Unpin + Send)>,
     length: &mut usize,
     limit: usize,
     preview: bool,
 ) -> Result<bool, Failure> {
     let mut line = Vec::new();
-    let mut buffer = [0_u8; 16 * 1024];
+    let mut buffer = vec![0_u8; MAX_BINARY_CHUNK_BYTES];
     loop {
         line.clear();
         if !read_line(io, &mut line, MAX_CHUNK_LINE).await? {
@@ -533,7 +553,12 @@ async fn read_chunks(
             if count == 0 {
                 return Err(Status::BadRequest.into());
             }
-            output.write_all(&buffer[..count]).await?;
+            let data = &buffer[..count];
+            if let Some(retained) = retained.as_deref_mut() {
+                tokio::try_join!(output.write_all(data), retained.write_all(data))?;
+            } else {
+                output.write_all(data).await?;
+            }
             remaining -= count;
         }
         let mut delimiter = [0; 2];
@@ -585,28 +610,79 @@ pub async fn replay(
     close: bool,
     service: Service,
     head: &[u8],
-    mut file: impl AsyncRead + Unpin,
+    file: tokio::fs::File,
 ) -> io::Result<()> {
+    let length = file.metadata().await?.len();
     let sections = format!(
         "{}=0, {}={}",
         service.header_section(),
         service.body_section(),
         head.len()
     );
-    reply(socket, Status::Ok, close, &sections, "", head, None).await?;
-    let mut buffer = [0; 16 * 1024];
-    loop {
-        let count = file.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        socket
-            .write_all(format!("{count:x}\r\n").as_bytes())
-            .await?;
-        socket.write_all(&buffer[..count]).await?;
-        socket.write_all(b"\r\n").await?;
+    if length == 0 {
+        return reply(socket, Status::Ok, close, &sections, "", head, Some(b"")).await;
     }
-    socket.write_all(b"0\r\n\r\n").await
+    reply_head(socket, Status::Ok, close, &sections, "", head, Some(length)).await?;
+    replay_bytes(socket, file, length).await?;
+    socket.write_all(b"\r\n0\r\n\r\n").await
+}
+
+#[cfg(target_os = "linux")]
+async fn replay_bytes(
+    socket: &mut TcpStream,
+    file: tokio::fs::File,
+    length: u64,
+) -> io::Result<()> {
+    use tokio::io::{AsyncSeekExt, Interest};
+
+    let file = file.into_std().await;
+    let mut offset = 0;
+    while offset < length {
+        let count = (length - offset) as usize;
+        let written = socket
+            .async_io(Interest::WRITABLE, || {
+                rustix::fs::sendfile(&*socket, &file, Some(&mut offset), count)
+                    .map_err(io::Error::from)
+            })
+            .await;
+        match written {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                let mut file = tokio::fs::File::from_std(file);
+                file.seek(io::SeekFrom::Start(offset)).await?;
+                return copy_exactly(socket, file, length - offset).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn replay_bytes(
+    socket: &mut TcpStream,
+    file: tokio::fs::File,
+    length: u64,
+) -> io::Result<()> {
+    copy_exactly(socket, file, length).await
+}
+
+async fn copy_exactly(
+    socket: &mut TcpStream,
+    file: tokio::fs::File,
+    length: u64,
+) -> io::Result<()> {
+    if tokio::io::copy(&mut file.take(length), socket).await? != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
 }
 
 pub async fn reply(
@@ -618,22 +694,42 @@ pub async fn reply(
     http_head: &[u8],
     body: Option<&[u8]>,
 ) -> io::Result<()> {
+    let length = body
+        .filter(|body| !body.is_empty())
+        .map(|body| body.len() as u64);
+    reply_head(io, status, close, sections, headers, http_head, length).await?;
+    if let Some(body) = body {
+        if body.is_empty() {
+            io.write_all(b"0\r\n\r\n").await?;
+        } else {
+            io.write_all(body).await?;
+            io.write_all(b"\r\n0\r\n\r\n").await?;
+        }
+    }
+    Ok(())
+}
+
+async fn reply_head(
+    socket: &mut TcpStream,
+    status: Status,
+    close: bool,
+    sections: &str,
+    headers: &str,
+    http_head: &[u8],
+    length: Option<u64>,
+) -> io::Result<()> {
+    use std::io::Write;
+
     let connection = if close { "Connection: close\r\n" } else { "" };
     let head = format!(
         "ICAP/1.0 {}\r\nISTag: \"{}\"\r\n{connection}{headers}Encapsulated: {sections}\r\n\r\n",
         status.line(),
         *ISTAG
     );
-    io.write_all(head.as_bytes()).await?;
-    io.write_all(http_head).await?;
-    if let Some(body) = body {
-        if !body.is_empty() {
-            io.write_all(format!("{:x}\r\n", body.len()).as_bytes())
-                .await?;
-            io.write_all(body).await?;
-            io.write_all(b"\r\n").await?;
-        }
-        io.write_all(b"0\r\n\r\n").await?;
+    let mut prefix = head.into_bytes();
+    prefix.extend_from_slice(http_head);
+    if let Some(length) = length {
+        write!(&mut prefix, "{length:x}\r\n")?;
     }
-    Ok(())
+    socket.write_all(&prefix).await
 }

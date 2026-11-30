@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 077
 
-if [[ $# != 1 || ! -d "$1" ]]; then
-    echo "Usage: generate-certs.sh <empty-directory>" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! -d "$1" || ( $# == 2 && "$2" != --with-envoy ) ]]; then
+    echo "Usage: generate-certs.sh <empty-directory> [--with-envoy]" >&2
     exit 2
 fi
 cd -- "$1"
@@ -48,3 +48,8 @@ create_leaf client-b ca clientAuth URI:spiffe://ocip.test/tenant/b
 create_leaf client-c ca clientAuth URI:spiffe://ocip.test/tenant/c
 create_leaf client-unknown ca clientAuth URI:spiffe://ocip.test/tenant/unknown
 create_leaf client-untrusted untrusted-ca clientAuth URI:spiffe://ocip.test/tenant/a
+
+if [[ ${2:-} == --with-envoy ]]; then
+    create_ca gateway-ca
+    create_leaf envoy gateway-ca serverAuth DNS:envoy,DNS:localhost,IP:127.0.0.1
+fi

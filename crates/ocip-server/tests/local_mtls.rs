@@ -191,6 +191,61 @@ async fn session(
 }
 
 #[tokio::test]
+async fn native_preview_blocks_early_and_rescans_the_entire_file_when_required() {
+    use ocip_core::inspection::MAX_FILE_PREVIEW_BYTES;
+    use std::io::Cursor;
+
+    let harness = Harness::start(None).await;
+    let mut client = harness.sdk("client-a").await;
+    let mut early = vec![b'x'; MAX_FILE_PREVIEW_BYTES + 1];
+    early[..2].copy_from_slice("é".as_bytes());
+    let unread_tail = tokio::io::duplex(1);
+    let early_verdict = client.inspect_file_with_preview(
+        Cursor::new(early).chain(unread_tail.0),
+        "application/octet-stream",
+        "test-block-on-match",
+        Direction::Request,
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), early_verdict)
+            .await
+            .unwrap()
+            .unwrap(),
+        StreamingDecision::Block
+    );
+    drop(unread_tail.1);
+
+    let scan = |body| {
+        let mut client = client.clone();
+        async move {
+            client
+                .inspect_file_with_preview(
+                    body,
+                    "application/octet-stream",
+                    "test-block-on-match",
+                    Direction::Request,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let mut boundary = vec![b'x'; MAX_FILE_PREVIEW_BYTES - 1];
+    boundary.extend_from_slice("é".as_bytes());
+    assert_eq!(scan(Cursor::new(boundary)).await, StreamingDecision::Block);
+    assert_eq!(
+        scan(Cursor::new(vec![b'x'; MAX_FILE_PREVIEW_BYTES])).await,
+        StreamingDecision::Allow
+    );
+    assert_eq!(
+        scan(Cursor::new(vec![b'x'; MAX_FILE_PREVIEW_BYTES + 1])).await,
+        StreamingDecision::Allow
+    );
+    drop(client);
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn reference_server_and_sdk_allow_block_and_mask_over_mtls() {
     let harness = Harness::start(None).await;
     let mut client = harness.sdk("client-a").await;
@@ -372,7 +427,7 @@ async fn rejects_bad_sequence_and_releases_slots_after_abort() {
         .send(request(inspect_request::Payload::Chunk(ContentChunk {
             sequence: 1,
             offset: 0,
-            data: vec![b'z'],
+            data: vec![b'z'].into(),
         })))
         .await
         .unwrap();
@@ -600,7 +655,7 @@ async fn slow_reader_preserves_buffered_result_and_does_not_stall_other_tenants(
         let chunk = ContentChunk {
             sequence: sequence as u64,
             offset: (sequence * 1_024) as u64,
-            data: part.to_vec(),
+            data: part.to_vec().into(),
         };
         sender
             .send(request(inspect_request::Payload::Chunk(chunk)))
@@ -714,7 +769,7 @@ async fn replays_buffered_server_vectors_over_grpc() {
                         .send(request(inspect_request::Payload::Chunk(ContentChunk {
                             sequence: event.sequence.unwrap(),
                             offset: event.offset.unwrap(),
-                            data,
+                            data: data.into(),
                         })))
                         .await
                         .unwrap();
@@ -799,6 +854,20 @@ struct FixturePeer {
 #[tonic::async_trait]
 impl ContentInspectionService for FixturePeer {
     type InspectStream = Pin<Box<dyn Stream<Item = Result<InspectResponse, Status>> + Send>>;
+
+    async fn preview_file(
+        &self,
+        _: Request<ocip_proto::v1alpha1::PreviewFileRequest>,
+    ) -> Result<Response<ocip_proto::v1alpha1::PreviewFileResponse>, Status> {
+        Err(Status::unimplemented("streaming fixture"))
+    }
+
+    async fn inspect_retained_file(
+        &self,
+        _: Request<ocip_proto::v1alpha1::InspectRetainedFileRequest>,
+    ) -> Result<Response<ocip_proto::v1alpha1::InspectRetainedFileResponse>, Status> {
+        Err(Status::unimplemented("streaming fixture"))
+    }
 
     async fn inspect(
         &self,

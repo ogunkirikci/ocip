@@ -7,13 +7,18 @@ publish = false
 
 [dependencies]
 async-stream = "0.3"
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+h2 = "0.4"
 ocip-client.workspace = true
 ocip-core.workspace = true
 prost.workspace = true
 prost-types = "0.14"
 tempfile = "3"
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tokio-stream = { workspace = true, features = ["net"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tonic.workspace = true
 tonic-prost = "=0.14.6"
 

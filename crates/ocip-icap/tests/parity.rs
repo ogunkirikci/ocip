@@ -7,7 +7,7 @@ use std::{
 };
 
 use ocip_client::{
-    Client, Direction, MAX_BUFFERED_BODY_BYTES, MAX_MULTIPART_STREAM_BYTES, Outcome,
+    Client, ContentEncoding, Direction, MAX_BINARY_STREAM_BYTES, MAX_BUFFERED_BODY_BYTES, Outcome,
 };
 use ocip_server::InspectionService;
 use tokio::{
@@ -112,6 +112,10 @@ async fn parity() {
     check_wire(&bridge).await;
     check_buffered_profiles(&mut native, &bridge).await;
     check_streamed_replay(&bridge).await;
+    let files = Bridge::start(&endpoint, certs.path(), "test-allow", "test-block-on-match");
+    check_streamed_files(&files).await;
+    let masking = Bridge::start(&endpoint, certs.path(), "test-mask", "test-mask");
+    check_encoded_bodies(&files, &masking).await;
     let mut gateway = bridge.connect().await;
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
@@ -349,8 +353,101 @@ async fn check_streamed_replay(bridge: &Bridge) {
         "the replay must preserve every multipart byte"
     );
 
-    let oversized = req.head(Some(MAX_MULTIPART_STREAM_BYTES + 1), media);
+    let oversized = req.head(Some(MAX_BINARY_STREAM_BYTES + 1), media);
     check_rejected(bridge, &req.icap_head(&oversized, true, ""), 413).await;
+}
+
+async fn check_streamed_files(bridge: &Bridge) {
+    let media = "application/octet-stream";
+    let mut body = vec![0xff; MAX_BINARY_STREAM_BYTES];
+    let req = Target::for_direction(Direction::Request);
+    let res = Target::for_direction(Direction::Response);
+    for (target, length) in [(&req, Some(body.len())), (&res, None)] {
+        let head = target.head(length, media);
+        let response = replay_file(bridge, target, &head, &body).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.http_head, head);
+        assert!(
+            response.body == body,
+            "binary replay must preserve every byte"
+        );
+        body.truncate(MAX_BUFFERED_BODY_BYTES + 1023);
+    }
+
+    body.extend_from_slice("é".as_bytes());
+    let head = res.head(Some(body.len()), media);
+    let response = replay_file(bridge, &res, &head, &body).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.http_head, BLOCK);
+    assert!(response.body.is_empty());
+
+    let oversized = req.head(Some(MAX_BINARY_STREAM_BYTES + 1), media);
+    check_rejected(bridge, &req.icap_head(&oversized, true, ""), 413).await;
+    let mut request = req.icap_head(&req.head(None, media), true, "");
+    request.extend_from_slice(format!("{:x}\r\n", MAX_BINARY_STREAM_BYTES + 1).as_bytes());
+    check_rejected(bridge, &request, 413).await;
+}
+
+async fn replay_file(bridge: &Bridge, target: &Target, head: &[u8], body: &[u8]) -> Response {
+    let mut gateway = bridge.connect().await;
+    let mut head = target.icap_head(head, true, "");
+    head.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+    let socket = gateway.get_mut();
+    socket.write_all(&head).await.unwrap();
+    socket.write_all(body).await.unwrap();
+    socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+    Response::read(&mut gateway).await
+}
+
+async fn check_encoded_bodies(files: &Bridge, masking: &Bridge) {
+    for (encoding, name) in [
+        (ContentEncoding::Gzip, "gzip"),
+        (ContentEncoding::Brotli, "br"),
+    ] {
+        let large = vec![0xff; MAX_BUFFERED_BODY_BYTES + 1];
+        let mut encoded = Vec::new();
+        encoding
+            .encode(large.as_slice(), &mut encoded, MAX_BINARY_STREAM_BYTES)
+            .await
+            .unwrap();
+        for direction in [Direction::Request, Direction::Response] {
+            let target = Target::for_direction(direction);
+            let head = encoded_head(&target, "application/octet-stream", name, encoded.len());
+            let response = replay_file(files, &target, &head, &encoded).await;
+            assert_eq!(
+                (response.status, response.http_head, response.body),
+                (200, head, encoded.clone())
+            );
+
+            let mut text = Vec::new();
+            encoding.encode(BODY, &mut text, 256).await.unwrap();
+            let head = encoded_head(&target, "text/plain", name, text.len());
+            let response = replay_file(masking, &target, &head, &text).await;
+            assert_eq!(response.status, 200);
+            let header = std::str::from_utf8(&response.http_head).unwrap();
+            assert!(header.contains(&format!("Content-Encoding: {name}\r\n")));
+            assert!(header.contains(&format!("Content-Length: {}\r\n", response.body.len())));
+            assert!(!header.contains("Digest:"));
+            let mut decoded = Vec::new();
+            encoding
+                .decode(response.body.as_slice(), &mut decoded, 256)
+                .await
+                .unwrap();
+            assert_eq!(decoded, b"aXb");
+        }
+        let request = Target::for_direction(Direction::Request);
+        let head = encoded_head(&request, "text/plain", name, encoded.len());
+        let response = replay_file(masking, &request, &head, &encoded).await;
+        assert_eq!(response.status, 413);
+        assert!(response.body.is_empty());
+    }
+}
+
+fn encoded_head(target: &Target, media: &str, name: &str, length: usize) -> Vec<u8> {
+    let mut head = target.head(Some(length), media);
+    head.truncate(head.len() - 2);
+    head.extend_from_slice(format!("Content-Encoding: {name}\r\n\r\n").as_bytes());
+    head
 }
 
 async fn check_rejected(bridge: &Bridge, request: &[u8], status: u16) {

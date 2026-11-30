@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 use tonic::Streaming;
 
 use crate::{
-    ClientError, ContentProfile, MAX_CHUNK_BYTES, ObservationDecision, Outcome, ProcessingMode,
-    StreamingFailureKind, message, rpc_error,
+    ClientError, ContentProfile, MAX_BINARY_CHUNK_BYTES, MAX_CHUNK_BYTES, ObservationDecision,
+    Outcome, ProcessingMode, StreamingFailureKind, message, rpc_error,
 };
 
 pub(super) struct BufferedResult {
@@ -65,9 +65,14 @@ pub(super) async fn transfer(
     {
         return Err(ClientError::Protocol.into());
     }
+    let chunk_cap = if mode == ProcessingMode::Buffered && content == ContentProfile::File {
+        MAX_BINARY_CHUNK_BYTES
+    } else {
+        MAX_CHUNK_BYTES
+    };
     let limits = ByteLimits {
         metadata_bytes: 512,
-        chunk_bytes: (MAX_CHUNK_BYTES as u64).min(limits.max_chunk_bytes.into()),
+        chunk_bytes: (chunk_cap as u64).min(limits.max_chunk_bytes.into()),
         input_bytes: (body_limit as u64).min(limits.max_input_bytes),
         output_bytes: (body_limit as u64).min(limits.max_output_bytes),
     };
@@ -83,7 +88,7 @@ pub(super) async fn transfer(
     let mut output = Vec::new();
     let mut offset = 0_u64;
     let mut sequence = 0_u64;
-    let mut buffer = [0_u8; MAX_CHUNK_BYTES];
+    let mut buffer = vec![0_u8; limits.chunk_bytes as usize];
     let mut pending_input = None;
     let mut terminal = None;
 
@@ -167,7 +172,7 @@ pub(super) async fn transfer(
                     drop(permit.send(message(RequestPayload::Chunk(ContentChunk {
                         sequence,
                         offset,
-                        data: data.to_vec(),
+                        data: bytes::Bytes::copy_from_slice(data),
                     }))));
                     offset += length as u64;
                     sequence += 1;
@@ -189,7 +194,7 @@ fn apply(session: &mut BufferedSession, event: Event) -> Result<(), ClientError>
     Ok(())
 }
 
-fn read_terminal(
+pub(super) fn read_terminal(
     complete: &SessionComplete,
 ) -> Result<(Decision, Option<ErrorReason>), ClientError> {
     if complete.audit_id.len() != 16 || complete.streaming_block.is_some() {

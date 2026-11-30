@@ -23,17 +23,22 @@ services:
     volumes:
       - server-tls:/server-tls
       - adapter-tls:/adapter-tls
+      - gateway-tls:/gateway-tls
+      - gateway-ca:/gateway-ca
     command:
       - bash
       - -ec
       - |
         scratch=$$(mktemp -d)
         trap 'rm -rf -- "$$scratch"' EXIT
-        bash /pilot/generate-certs.sh "$$scratch"
+        bash /pilot/generate-certs.sh "$$scratch" --with-envoy
         install -m 0644 "$$scratch/ca.pem" "$$scratch/server.pem" /server-tls/
         install -m 0600 "$$scratch/server.key" /server-tls/
         install -m 0644 "$$scratch/ca.pem" "$$scratch/client-a.pem" /adapter-tls/
         install -m 0600 "$$scratch/client-a.key" /adapter-tls/
+        install -m 0644 "$$scratch/envoy.pem" /gateway-tls/
+        install -o 101 -m 0600 "$$scratch/envoy.key" /gateway-tls/
+        install -m 0644 "$$scratch/gateway-ca.pem" /gateway-ca/ca.pem
 
   ocip:
     <<: *pilot-image
@@ -81,31 +86,78 @@ services:
     environment: {ADAPTER_PORT: "5449"}
     command: ["ocip-envoy", "--multipart-streaming", "0.0.0.0:5449", "https://ocip:5443", "localhost", "/tls", "test-block-on-match", "test-allow"]
 
+  file-stream:
+    <<: *adapter
+    environment: {ADAPTER_PORT: "5450"}
+    command: ["ocip-envoy", "--file-preview", "0.0.0.0:5450", "https://ocip:5443", "localhost", "/tls", "test-block-on-match", "test-block-on-match"]
+
   origin:
     <<: *pilot-image
     command: ["python3", "/pilot/origin.py"]
+    volumes:
+      - gateway-ca:/gateway-ca:ro
     healthcheck:
       test: ["CMD-SHELL", "bash -c ': >/dev/tcp/127.0.0.1/18081'"]
       interval: 1s
       timeout: 1s
       retries: 15
 
+  websocket-origin:
+    <<: *pilot-image
+    command: ["python3", "/pilot/websocket.py", "origin"]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': >/dev/tcp/127.0.0.1/18082'"]
+      interval: 1s
+      timeout: 1s
+      retries: 15
+
+  websocket-adapter:
+    <<: *adapter
+    depends_on:
+      ocip: {condition: service_healthy}
+      websocket-origin: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ': >/dev/tcp/127.0.0.1/5451 && : >/dev/tcp/127.0.0.1/5452'"]
+      interval: 1s
+      timeout: 1s
+      retries: 15
+    command: ["ocip-envoy", "--websocket", "--h2-listen", "0.0.0.0:5452", "0.0.0.0:5451", "https://ocip:5443", "localhost", "/tls", "test-block-on-match", "test-block-on-match", "ws://websocket-origin:18082/ws"]
+
   envoy:
     image: envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
-    command: ["-c", "/etc/envoy/pilot.yaml", "--log-level", "warning"]
+    environment:
+      OCIP_ENVOY_H3_PORT: "${OCIP_ENVOY_H3_PORT:-18085}"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        case "$$OCIP_ENVOY_H3_PORT" in
+          *[!0-9]*) exit 2 ;;
+          0) OCIP_ENVOY_H3_PORT=18085 ;;
+        esac
+        sed "s/h3=\":18085\"/h3=\":$$OCIP_ENVOY_H3_PORT\"/" /etc/envoy/pilot.yaml > /tmp/pilot.yaml
+        exec /docker-entrypoint.sh envoy -c /tmp/pilot.yaml --log-level warning
     depends_on:
+      certs: {condition: service_completed_successfully}
       adapter: {condition: service_healthy}
       allow: {condition: service_healthy}
       request-block: {condition: service_healthy}
       response-block: {condition: service_healthy}
       multipart-stream: {condition: service_healthy}
       multipart-stream-block: {condition: service_healthy}
+      file-stream: {condition: service_healthy}
+      websocket-adapter: {condition: service_healthy}
       origin: {condition: service_healthy}
     ports:
       - "127.0.0.1:${OCIP_ENVOY_PORT:-18080}:18080"
+      - "127.0.0.1:${OCIP_ENVOY_H2_PORT:-18083}:18083"
+      - "127.0.0.1:${OCIP_ENVOY_H2_TLS_PORT:-18084}:18084"
+      - "127.0.0.1:${OCIP_ENVOY_H3_PORT:-18085}:18085/udp"
     volumes:
       - ./envoy.yaml:/etc/envoy/pilot.yaml:ro
+      - gateway-tls:/gateway-tls:ro
 
 volumes:
   server-tls:
   adapter-tls:
+  gateway-tls:
+  gateway-ca:

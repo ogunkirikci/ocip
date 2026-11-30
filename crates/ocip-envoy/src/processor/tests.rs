@@ -132,7 +132,7 @@ fn payload_headers(length: usize) -> HttpHeaders {
 
 fn payload(bytes: &[u8]) -> HttpBody {
     HttpBody {
-        body: bytes.to_vec(),
+        body: prost::bytes::Bytes::copy_from_slice(bytes),
         end_of_stream: true,
         ..Default::default()
     }
@@ -418,7 +418,7 @@ async fn rejects_ambiguous_or_unsupported_headers_before_inspection() {
             vec![
                 header("content-length", "1"),
                 header("content-type", "text/plain"),
-                header("content-encoding", "gzip"),
+                header("content-encoding", "zstd"),
             ],
             StatusCode::UnsupportedMediaType,
             "ocip_unsupported_profile",

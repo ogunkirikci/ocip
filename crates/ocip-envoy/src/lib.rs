@@ -1,8 +1,8 @@
 //! Envoy v1.40.2 external processing adapters and bindings.
 
-mod multipart;
 mod observe;
 mod processor;
+mod streaming;
 
 // These lints concern shapes and accessor names inherited from upstream schemas.
 #[allow(clippy::large_enum_variant, clippy::len_without_is_empty)]
@@ -11,6 +11,7 @@ mod generated {
 }
 
 pub use generated::*;
-pub use multipart::MultipartProcessor;
 pub use observe::{ObserveProcessor, ObserveProcessorStats};
 pub use processor::BufferedProcessor;
+pub use streaming::StreamingProcessor;
+pub use streaming::StreamingProcessor as MultipartProcessor;
