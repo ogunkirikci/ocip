@@ -13,3 +13,5 @@
 !examples/icap/squid-parity.py
 !examples/clamav
 !examples/clamav/parity.py
+!examples/clamav/benchmark.py
+!examples/clamav/envoy-benchmark.yaml

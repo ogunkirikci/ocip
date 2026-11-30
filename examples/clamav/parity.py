@@ -1,7 +1,8 @@
 """Compare native c-icap and OCIP against the same live ClamAV daemon."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from gzip import compress as gzip_compress
 from io import BytesIO
 from pathlib import Path
 import runpy
@@ -10,6 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+import brotli
 
 ROOT = Path(__file__).resolve().parents[2]
 icap = runpy.run_path(str(ROOT / "examples/icap/squid-parity.py"))
@@ -32,18 +34,21 @@ class Origin(icap["Origin"]):
             self.server.received[index] = len(body)
         self.send_response(201)
         self.send_header("Content-Type", self.headers["Content-Type"])
+        if encoding := self.headers.get("Content-Encoding"):
+            self.send_header("Content-Encoding", encoding)
         self.send_header("Content-Length", str(length))
         self.end_headers()
         self.wfile.write(body)
 
 
 def cases():
-    for large in (False, True):
+    for label in ("raw-file", "multipart-stream", "raw-file-stream"):
+        large = label != "raw-file"
         for detected in (False, True):
             payload = bytes([0, 255]) * ((640 * 1024) if large else 1024)
             payload += MARKER if detected else b"ordinary-clean-content"
             content_type = "application/octet-stream"
-            if large:
+            if label == "multipart-stream":
                 content_type = "multipart/form-data; boundary=ClamAVParity"
                 payload = (
                     b"--ClamAVParity\r\nContent-Disposition: form-data; name=file; "
@@ -51,7 +56,7 @@ def cases():
                     + payload + b"\r\n--ClamAVParity--\r\n"
                 )
             yield Case(
-                "multipart-stream" if large else "raw-file",
+                label,
                 "detected" if detected else "clean",
                 "clamav", content_type, payload, MARKER if detected else b"ordinary-clean-content",
                 403 if detected else 201, None if detected else payload,
@@ -82,6 +87,51 @@ def wait_for_socket(child, address, command=None):
             return connection.recv(64) == b"PONG\0"
 
     icap["wait_until"](ready, child, timeout=20)
+
+
+def compare_encoded(args, work, origin, native, bridge, scan_log):
+    for encoding, compress in (("gzip", gzip_compress), ("br", brotli.compress)):
+        clean = b"\x00\xff" * (640 * 1024)
+        for verdict, decoded, expected in (
+            ("clean", clean, 201),
+            ("detected", clean + MARKER * 4, 403),
+            ("malformed", clean, 500),
+            ("decoded-limit", b"x" * (16 * 1024 * 1024 + 1), 413),
+        ):
+            encoded = compress(decoded)
+            if verdict == "malformed":
+                encoded = encoded[:len(encoded) // 2]
+            assert MARKER not in encoded
+            case = Case("encoded-" + encoding, verdict, "clamav", "application/octet-stream",
+                        encoded, MARKER, expected, encoded if expected == 201 else None, encoding)
+            for path in ("reqmod", "respmod"):
+                for label, port, service in (("ICAP", native, "virus_scan"), ("OCIP", bridge, path)):
+                    hits = origin.requests
+                    before = scan_log.read_text().count("OCIP.Parity.TestOnly")
+                    clean_before = scan_log.read_text().count(": OK")
+                    status, received = icap["through_squid"](
+                        args, work, origin.server_port, path, port, f"{label}-{path}-{case.label}",
+                        case, service, read_partial=(label == "ICAP"), bounded_wait=8 if label == "ICAP" else None,
+                    )
+                    log = scan_log.read_text()
+                    detected = log.count("OCIP.Parity.TestOnly") > before
+                    clean_scan = log.count(": OK") > clean_before
+                    delivered = received == encoded
+                    origin_bytes = sum(origin.received[hits:])
+                    if label == "OCIP":
+                        if expected == 201:
+                            assert status == 201 and delivered and clean_scan
+                        else:
+                            assert not delivered and encoded not in received
+                            if path == "reqmod":
+                                assert origin.requests == hits
+                            if verdict == "detected":
+                                assert status == 403 and received == b"" and detected
+                            else:
+                                assert status is not None and status >= 400 and not detected and not clean_scan
+                    print(f"{path.upper()} {case.label} {label}: HTTP {status}, "
+                          f"exact encoded body delivered={delivered}, origin bytes={origin_bytes}, "
+                          f"ClamAV {'FOUND' if detected else 'OK' if clean_scan else 'no verdict'}", flush=True)
 
 
 def free_port():
@@ -124,14 +174,18 @@ def native_icap_status(port, case):
             return int(line[1]), sections
 
 
-def compare(args, work, origin, native, bridge, case, outage=False):
+def compare(args, work, origin, native, bridge, case, scan_log=None):
+    outage = scan_log is None
     for path in ("reqmod", "respmod"):
         counts = []
         origin_bytes = []
         results = []
-        large_block = case.label == "multipart-stream-detected"
+        large = case.profile in ("multipart-stream", "raw-file-stream")
+        large_block = large and case.verdict == "detected"
         for label, port, service in (("c-icap", native, "virus_scan"), ("ocip", bridge, path)):
             hits = origin.requests
+            scan_result = "OCIP.Parity.TestOnly" if case.verdict == "detected" else ": OK"
+            before = scan_log.read_text().count(scan_result) if scan_log else 0
             result = icap["through_squid"](
                 args, work, origin.server_port, path, port, f"{label}-{path}-{case.label}",
                 case, service, read_partial=(label == "c-icap" and case.expected_body is None),
@@ -140,10 +194,16 @@ def compare(args, work, origin, native, bridge, case, outage=False):
             counts.append(origin.requests - hits)
             origin_bytes.append(sum(origin.received[hits:]))
             results.append(result)
+            if scan_log:
+                assert scan_log.read_text().count(scan_result) > before, (path, label, case.label, "missing ClamAV verdict")
         statuses = tuple(result[0] for result in results)
         legacy_abort = large_block and (statuses[0] is None or 500 <= statuses[0] < 600)
         if outage:
-            assert all(400 <= status < 600 for status in statuses), (path, case.label, statuses)
+            assert statuses[1] == 500, (path, case.label, statuses)
+            assert (
+                statuses[0] is not None and 400 <= statuses[0] < 600
+                or statuses[0] is None and large and path == "respmod"
+            ), (path, case.label, statuses)
         elif legacy_abort:
             assert statuses[1] == 403, (path, case.label, statuses)
             if path == "reqmod":
@@ -153,17 +213,20 @@ def compare(args, work, origin, native, bridge, case, outage=False):
         else:
             assert statuses == (case.expected_status,) * 2, (path, case.label, statuses)
         if case.expected_body is None:
-            responses = results[1:] if legacy_abort else results
             assert all(
-                case.marker not in data and case.body[:64] not in data for _, data in responses
+                case.marker not in data and case.body[:64] not in data for _, data in results
             ), (path, case.label, "payload leak")
+            if statuses[0] is None:
+                assert results[0][1] == b"", (path, case.label, "bytes before ICAP abort")
             if not outage:
                 assert results[1][1] == b"", (path, case.label, "non-empty OCIP block body")
         else:
             assert all(data == case.expected_body for _, data in results), (path, case.label, "changed bytes")
         expected_hits = int(path == "respmod" or case.expected_status == 201)
         assert counts[1] == expected_hits, (path, case.label, counts)
-        if legacy_abort:
+        if path == "reqmod" and case.expected_body is None:
+            assert origin_bytes == [0, 0], (path, case.label, origin_bytes)
+        if legacy_abort or (large and outage):
             if path == "reqmod":
                 print(f"{path.upper()} {case.label}: c-icap gateway opened {counts[0]} "
                       f"origin request(s), sent {origin_bytes[0]} original bytes", flush=True)
@@ -172,19 +235,24 @@ def compare(args, work, origin, native, bridge, case, outage=False):
                       f"{len(results[0][1])} HTTP response body bytes before abort", flush=True)
         else:
             assert counts[0] == expected_hits, (path, case.label, counts)
+        native_status = statuses[0] or ("incomplete response" if outage else "timeout")
         print(
             f"{path.upper()} {case.label} {len(case.body)} input bytes: "
-            f"ICAP HTTP {statuses[0] or 'timeout'}, OCIP HTTP {statuses[1]}, "
+            f"ICAP HTTP {native_status}, OCIP HTTP {statuses[1]}, "
             f"{len(case.expected_body or b'')} original bytes delivered by OCIP",
             flush=True,
         )
 
 
-def main():
+def print_versions():
     subprocess.run(
         ["dpkg-query", "-W", "clamav-daemon", "c-icap", "libc-icap-mod-virus-scan", "squid"],
         check=True,
     )
+
+
+@contextmanager
+def scanner_stack(*, disable_cache=False, enable_bridge=True, file_descriptor=False):
     with TemporaryDirectory(prefix="ocip-clamav-") as directory, ExitStack() as services:
         work = Path(directory)
         certs = work / "certs"
@@ -199,6 +267,7 @@ def main():
             f"DatabaseDirectory {database}\nLocalSocket {scanner_socket}\n"
             "LocalSocketMode 0600\nForeground yes\nLogClean yes\n"
             "StreamMaxLength 16M\nMaxFileSize 16M\nMaxScanSize 32M\nAlertExceedsMax yes\n"
+            + ("DisableCache yes\n" if disable_cache else "")
         )
         process = icap["process"]
         scanner_log = work / "clamd.log"
@@ -225,32 +294,50 @@ def main():
         wait_for_socket(reference, ("127.0.0.1", port))
 
         ocip_log = work / "ocip.log"
-        backend = services.enter_context(
-            process(["ocip-server", "127.0.0.1:0", certs, "--clamd-socket", scanner_socket], ocip_log)
-        )
+        command = ["ocip-server", "127.0.0.1:0", certs, "--clamd-socket", scanner_socket]
+        if file_descriptor:
+            command.append("--clamd-file-descriptor")
+        backend = services.enter_context(process(command, ocip_log))
         server_port = icap["announced_port"](backend, ocip_log, "OCIP listening on ")
         bridge_log = work / "bridge.log"
-        bridge = services.enter_context(process([
-            "ocip-icap", "127.0.0.1:0", f"https://127.0.0.1:{server_port}", "localhost",
-            certs, "clamav", "clamav",
-        ], bridge_log))
-        bridge_port = icap["announced_port"](bridge, bridge_log, "ICAP bridge listening on ")
+        bridge = bridge_port = None
+        if enable_bridge:
+            bridge = services.enter_context(process([
+                "ocip-icap", "127.0.0.1:0", f"https://127.0.0.1:{server_port}", "localhost",
+                certs, "clamav", "clamav",
+            ], bridge_log))
+            bridge_port = icap["announced_port"](bridge, bridge_log, "ICAP bridge listening on ")
+        yield SimpleNamespace(
+            work=work, scanner=scanner, scanner_log=scanner_log, reference=reference,
+            reference_port=port, backend=backend, bridge=bridge, bridge_port=bridge_port, bridge_log=bridge_log,
+            backend_log=ocip_log, backend_port=server_port, certs=certs,
+        )
+
+
+def main():
+    print_versions()
+    with scanner_stack() as stack, ExitStack() as services:
+        work = stack.work
+        port = stack.reference_port
+        bridge_port = stack.bridge_port
+        scanner_log = stack.scanner_log
+        scanner = stack.scanner
         origin = services.enter_context(icap["serve"](icap["ThreadingHTTPServer"](("127.0.0.1", 0), Origin)))
         origin.requests = 0
         origin.received = []
         args = SimpleNamespace(squid="squid", squid_config="icap_io_timeout 10 seconds\n")
         matrix = list(cases())
         for case in matrix:
-            compare(args, work, origin, port, bridge_port, case)
-        scan_log = scanner_log.read_text()
-        expected_detections = 4 * sum(case.verdict == "detected" for case in matrix)
-        assert scan_log.count("OCIP.Parity.TestOnly") >= expected_detections, "expected a ClamAV detection for each blocked path"
-        print("ClamAV recorded detections from both adapters", flush=True)
+            compare(args, work, origin, port, bridge_port, case, scanner_log)
+        print("ClamAV recorded the expected verdict for each adapter and direction", flush=True)
+        compare_encoded(args, work, origin, port, bridge_port, scanner_log)
 
         scanner.kill()
         scanner.wait(timeout=10)
-        outage = replace(next(cases()), verdict="scanner-unavailable", expected_status=500, expected_body=None)
-        compare(args, work, origin, port, bridge_port, outage, outage=True)
+        for case in matrix:
+            if case.profile in ("raw-file", "raw-file-stream") and case.verdict == "clean":
+                outage = replace(case, verdict="scanner-unavailable", expected_status=500, expected_body=None)
+                compare(args, work, origin, port, bridge_port, outage)
 
 
 if __name__ == "__main__":
